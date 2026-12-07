@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Cherry for Thunderbird</title>
+<style>
+:root {color-scheme: light dark; font: menu} body {margin:20px;max-width:54rem}
+label {display:block;margin:14px 0 5px} textarea,select,button {font:inherit}
+textarea {width:100%;box-sizing:border-box;padding:8px} button {padding:6px 12px;margin:6px 5px 0 0}
+#subject {font-weight:bold;overflow-wrap:anywhere} #status {white-space:pre-wrap}
+.languages {display:flex;align-items:end;gap:8px;flex-wrap:wrap}
+.languages label {flex:1;margin:0} select {max-width:100%;padding:5px}
+.languages select {display:block;width:100%;margin-top:5px}
+#translator p {margin:6px 0;opacity:.85}
+textarea {resize:vertical}
+</style></head>
+<body><p id="subject"></p><label for="action">Action</label><select id="action"></select>
+<section id="translator" hidden>
+<label for="engine">Translation engine</label>
+<select id="engine"><option value="cherry">Cherry selected model</option><option value="offline">Cherry Translator - Offline (Argos)</option><option value="groq">Cherry Translator - Groq (cloud)</option><option value="gemini">Cherry Translator - Gemini (cloud)</option></select>
+<p id="notice"></p>
+<div class="languages"><label>From<select id="src"></select></label><button id="swap" disabled>Swap</button><label>To<select id="dst"></select></label></div>
+<label for="original">Text to translate</label><textarea rows="7" id="original" placeholder="Type or paste text here"></textarea>
+</section>
+<label for="instructions">Directions (optional)</label><textarea rows="3" id="instructions" placeholder="For example, keep it brief"></textarea>
+<button id="ask" disabled>Ask Cherry</button><p role="status" id="status">Loading message…</p>
+<section id="result" hidden><label for="output">Cherry’s response</label><textarea id="output" rows="9"></textarea>
+<button id="copy">Copy</button><button id="apply" hidden></button></section>
+<script src="pair.js"></script><script src="client.js"></script><script src="panel.js"></script></body></html>

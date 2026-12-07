@@ -25,7 +25,7 @@ def main():
                 request["path"], request["model"], request["language"],
                 on_progress=lambda *v: send("progress", *v), words=request["words"],
                 on_segment=lambda seg: send("segment", seg), on_status=lambda msg: send("status", msg),
-                conservative=request["conservative"], hint=request.get("hint"))
+                conservative=request["conservative"], hint=request.get("hint"), keep_audio=False)
             del result["audio"]
         else:
             result = engine.diarize(engine._decode_with_av(request["path"]), request["num_speakers"],

@@ -1,7 +1,7 @@
 """Cerry token control. Enable cerry_tokens in plugins.json; restart Cerry.
 
 Caps every chat.completions.create call that uses Cerry's get_client (including Jobs,
-style learning, memory and document study). Hermes' external gateway is NOT covered.
+style learning, memory and document study).
 The cap is PER ATTEMPT, not a daily budget or a currency limit. Fallback attempts are
 separate requests and can each cost tokens. Existing smaller limits are preserved.
 
@@ -19,6 +19,7 @@ import threading
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox
+from routing import InputLimitError
 
 ORDER = 85
 DEFAULTS = {'enabled': True, 'output_limit': 4096, 'input_char_limit': 0,
@@ -51,7 +52,7 @@ def capped_arguments(kwargs, provider, cfg):
     chars = text_characters(result.get('messages'))
     guard = int(cfg.get('input_char_limit', 0))
     if guard and chars > guard:
-        raise ValueError(f'Token control blocked this request: {chars:,} text characters exceed '
+        raise InputLimitError(f'Token control blocked this request: {chars:,} text characters exceed '
                          f'the {guard:,}-character guard. Increase the guard or reduce the input. '
                          'No prompt was truncated.')
     present = [p for p in PARAMETERS if result.get(p) is not None]
@@ -103,7 +104,8 @@ class Completions:
 
     def create(self, *args, **kwargs):
         with self.lock:
-            snapshot = json.loads(json.dumps(self.cfg))
+            snapshot = dict(self.cfg)
+            snapshot['provider_parameters'] = dict(self.cfg.get('provider_parameters') or {})
         params, info = capped_arguments(kwargs, self.provider, snapshot)
         if info:
             self.notify(f"Token cap: {info['limit']:,}; text input: {info['characters']:,} characters "
@@ -129,6 +131,12 @@ class Client:
     def with_options(self, *args, **kwargs):
         return Client(self._real.with_options(*args, **kwargs), self._provider,
                       self._cfg, self._lock, self._notify)
+
+    def for_work(self):
+        # Preserve user token caps around the Work-specific response deadline.
+        if not hasattr(type(self._real), "for_work"):
+            return self
+        return Client(self._real.for_work(), self._provider, self._cfg, self._lock, self._notify)
 
     def __getattr__(self, name):
         return getattr(self._real, name)
@@ -161,7 +169,17 @@ def install(ns):
         if app is not None:
             # Queue only: model requests often run on background threads.
             app.q.put(('status', text))
-    ns['get_client'] = lambda provider: Client(original_client(provider), provider, cfg, lock, notify)
+    wrapped_clients = {}
+
+    def get_client(provider):
+        real = original_client(provider)
+        cached = wrapped_clients.get(provider)
+        if cached is not None and cached[0] is real:
+            return cached[1]
+        wrapped = Client(real, provider, cfg, lock, notify)
+        wrapped_clients[provider] = (real, wrapped)
+        return wrapped
+    ns['get_client'] = get_client
     original_init, original_send = App.__init__, App.send
 
     def init(app, *args, **kwargs):

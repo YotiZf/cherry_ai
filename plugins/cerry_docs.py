@@ -23,14 +23,22 @@ def install(ns):
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA synchronous=OFF")
         db.execute("CREATE TABLE IF NOT EXISTS pages (key TEXT PRIMARY KEY, data TEXT NOT NULL, used REAL NOT NULL)")
-        db.execute("DELETE FROM pages WHERE used < ?", (time.time() - KEEP_DAYS * 86400,))
+        db.execute("CREATE INDEX IF NOT EXISTS idx_pages_used ON pages(used)")
+
+    def _prune_old():
+        try:
+            with lock:
+                db.execute("DELETE FROM pages WHERE used < ?", (time.time() - KEEP_DAYS * 86400,))
+        except sqlite3.Error:
+            pass
+    threading.Thread(target=_prune_old, daemon=True).start()
     original_extract = doc_manager.extract_pages
 
     def cached(path):
         p = Path(path)
         try:
             st = p.stat()
-            key = f"{p}|{st.st_mtime_ns}|{st.st_size}"
+            key = f"v2|{p}|{st.st_mtime_ns}|{st.st_size}"
         except OSError:
             return original_extract(path)
         try:

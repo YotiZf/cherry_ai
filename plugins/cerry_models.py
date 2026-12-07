@@ -26,6 +26,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 import tkinter as tk
 from tkinter import ttk, messagebox
+import model_limits
 
 INSTALL_FLAG = "_cm_installed"
 SEED_ID = "nvidia4"
@@ -50,6 +51,32 @@ def walk(widget):
 def short(text, n=140):
     text = re.sub(r"\s+", " ", str(text)).strip()
     return text if len(text) <= n else text[: n - 1] + "..."
+
+
+def provider_report(rows, profiles=None, stopped=False):
+    lines = ["Provider model scan", "Available means a live test prompt returned successfully."]
+    available = sum(result.startswith("ok ") for _, _, result in rows)
+    lines.append(f"{available} available of {sum(bool(mid) for _, mid, _ in rows)} discovered model(s).")
+    checks = {}
+    if profiles is not None:
+        checks = {(m["provider"], m["id"]): profile for m, profile in profiles}
+        passed = sum(p["status"] == "passed" for p in checks.values())
+        lines.append(f"Agentic checks {'stopped' if stopped else 'completed'}: {passed} passed "
+                     f"of {len(checks)} tested. Details in agentic_scan.txt.")
+    lines.append("")
+    for provider, mid, result in rows:
+        ok = result.startswith("ok ")
+        line = f"{'AVAILABLE' if ok else 'UNAVAILABLE':11} {provider}: {mid or '(provider)'} - {result}"
+        if profiles is not None:
+            profile = checks.get((provider, mid))
+            if profile:
+                line += f" | Work: {profile['status'].upper()} ({profile.get('elapsed_seconds', '?')}s)"
+                if profile.get("protocol"):
+                    line += " " + profile["protocol"]
+            else:
+                line += " | Work: NOT TESTED" if ok else " | Work: SKIPPED"
+        lines.append(line)
+    return "\n".join(lines) + "\n"
 
 
 class Manager:
@@ -272,6 +299,15 @@ class Manager:
 
     # ------------------------------------------------------------ main-window integration
     def main_combobox(self):
+        if self.app is not None and hasattr(self.app, "model_picker"):
+            return self.app.model_picker
+        cb = getattr(self, "_main_cb", None)
+        if cb is not None:
+            try:
+                if cb.winfo_exists():
+                    return cb
+            except Exception:
+                pass
         app = self.app
         if app is None:
             return None
@@ -279,6 +315,7 @@ class Manager:
             var = str(app.model_var)
             for w in walk(app):
                 if isinstance(w, ttk.Combobox) and str(w.cget("textvariable")) == var:
+                    self._main_cb = w
                     return w
         except Exception:
             pass
@@ -295,6 +332,8 @@ class Manager:
                 cb.configure(values=labels)
             if labels and app.model_var.get() not in labels:
                 app.model_var.set(labels[0])
+            if labels and hasattr(app, "work_model_var") and app.work_model_var.get() not in labels:
+                app.work_model_var.set(app.model_var.get())
         except Exception:
             pass
 
@@ -304,8 +343,11 @@ class Manager:
         t0 = time.time()
         try:
             client = self.ns["get_client"](e["provider"])
+            gemini = e["provider"] == "gemini" and e["id"].startswith("gemini-")
+            if gemini and hasattr(type(client), "for_work"):
+                client = client.for_work()
             try:
-                client = client.with_options(timeout=45, max_retries=0)
+                client = client.with_options(timeout=90 if gemini else 45, max_retries=0)
             except Exception:
                 pass
             r = client.chat.completions.create(
@@ -390,12 +432,144 @@ class Manager:
                          ("Close", win.destroy)):
             ttk.Button(r2, text=text, command=fn).pack(side="left", padx=3)
         ttk.Button(r2, text="Scan keyed providers...", command=self.scan_providers).pack(side="left", padx=3)
+        ttk.Button(r2, text="Agentic scan…", command=self.agentic_scan).pack(side="left", padx=3)
+        ttk.Button(r2, text="Check limits…", command=self.show_limits).pack(side="left", padx=3)
         self.order_var = tk.BooleanVar(value=self.use_order)
         ttk.Checkbutton(win, text="Use this order for fallback (otherwise Routing's own order is kept)",
                         variable=self.order_var, command=self.order_changed).pack(anchor="w", padx=10, pady=4)
+        coordinator = tk.BooleanVar(master=win, value=self.app.settings.get("flash_lite_coordinator", False))
+        def save_coordinator():
+            self.app.settings["flash_lite_coordinator"] = coordinator.get()
+            self.ns["save_settings"](self.app.settings)
+        ttk.Checkbutton(win, text="Let Nemotron Ultra coordinate Flash-Lite Work when both are allowed for the task",
+                        variable=coordinator, command=save_coordinator).pack(anchor="w", padx=10, pady=4)
         self.info_var = tk.StringVar(value="Select a model, then use the buttons. Alt+Up / Alt+Down also move it.")
         ttk.Label(win, textvariable=self.info_var, style="Muted.TLabel", wraplength=960).pack(fill="x", padx=10, pady=(0, 8))
         self.fill()
+
+    def agentic_scan(self):
+        from work_capability_window import WorkCapabilityWindow
+        WorkCapabilityWindow(self.app, self.ns, self.ns["save_settings"])
+
+    def show_limits(self, query=""):
+        window = tk.Toplevel(self.app)
+        window.title("Model rate limits")
+        window.geometry("850x530")
+        controls = ttk.Frame(window, padding=8)
+        controls.pack(fill="x")
+        query_var = tk.StringVar(master=window, value=query)
+        entry = ttk.Entry(controls, textvariable=query_var)
+        entry.pack(side="left", fill="x", expand=True)
+        from tkinter.scrolledtext import ScrolledText
+        output = ScrolledText(window, wrap="word", state="disabled")
+        output.pack(fill="both", expand=True, padx=8, pady=8)
+        quota_path = Path(self.ns["DATA_DIR"]) / "gemini_quota_snapshot.json"
+
+        def import_gemini():
+            dialog = tk.Toplevel(window)
+            dialog.title("Import Gemini project limits")
+            ttk.Label(dialog, text="Paste one row per model: Model ID | RPM | TPM | RPD. Tabs also work.").pack(padx=10, pady=8)
+            editor = ScrolledText(dialog, width=80, height=12)
+            editor.pack(fill="both", expand=True, padx=10)
+
+            def save():
+                from datetime import date
+                from workspace import write_atomic
+                try:
+                    rows = model_limits.parse_gemini_quotas(editor.get("1.0", "end"))
+                    write_atomic(quota_path, json.dumps({"imported": date.today().isoformat(), "models": rows}, indent=2))
+                except (OSError, ValueError) as exc:
+                    messagebox.showerror("Gemini quota import", str(exc), parent=dialog)
+                    return
+                dialog.destroy()
+                refresh()
+
+            ttk.Button(dialog, text="Save quota snapshot", command=save).pack(pady=8)
+            editor.focus_set()
+
+        def display(text):
+            output.configure(state="normal")
+            output.delete("1.0", "end")
+            output.insert("1.0", text)
+            output.configure(state="disabled")
+
+        def refresh():
+            query = query_var.get().strip().casefold()
+            providers = {name: dict(cfg) for name, cfg in self.providers.items()}
+            first, _, tail = query.partition(" ")
+            explicit = first if first in providers else None
+            catalog = explicit and tail.strip() in ("", "all")
+            local_only = self.app.policy.local_only
+            entries = [dict(row) for row in self.entries if
+                       ((not query and row.get("enabled", True)) or query == "all" or
+                        (query and (not explicit or row["provider"] == explicit)
+                         and model_limits.matches_model(tail.strip() if explicit else query,
+                                                       row["provider"], row["id"], row["label"])))]
+            display("Checking limits…")
+            button.configure(state="disabled")
+
+            def job():
+                notes = []
+                selected = entries
+                try:
+                    snapshot = json.loads(quota_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    snapshot = {}
+                if catalog or (explicit and not selected):
+                    if catalog:
+                        selected = [dict(row) for row in self.entries if row["provider"] == explicit]
+                    if not local_only or providers[explicit]["local"]:
+                        try:
+                            if explicit == "gemini":
+                                self.reload_keys()
+                                key = os.getenv(providers[explicit]["env"], "").strip()
+                                ids = model_limits.gemini_catalog(key) if key else self.list_remote(explicit)
+                            else:
+                                ids = self.list_remote(explicit)
+                            selected = [dict(provider=explicit, id=mid, label=mid)
+                                        for mid in ids
+                                        if catalog or model_limits.matches_model(tail.strip(), explicit, mid)]
+                        except Exception:
+                            notes.append("Provider catalog unavailable. Showing configured models for this provider.")
+                    else:
+                        notes.append("Local only is enabled. Showing saved models.")
+                rows = ["Providers: " + ", ".join(sorted(providers)),
+                        "Blank = enabled models · provider all = provider catalog · name or ID = specific model",
+                        "RPM/RPD = requests per minute/day · TPM/TPD = tokens per minute/day", *notes, ""]
+                if not selected:
+                    rows.append("No matching configured models.")
+                for row in selected:
+                    provider, mid = row["provider"], row["id"]
+                    quota = model_limits.model_quota(provider, mid, providers.get(provider, {}).get("local", False))
+                    if provider == "gemini":
+                        stored = snapshot.get("models", {}).get(mid.casefold())
+                        if stored:
+                            rpm, tpm, rpd = stored
+                            quota = f"{rpm} RPM · {tpm} TPM · {rpd} RPD (AI Studio snapshot imported {snapshot['imported']})"
+                        else:
+                            quota = "No numeric quota imported for this model. Use Import Gemini limits."
+                    rows.append(f"{row['label']}  [{provider}: {mid}]\n  {quota}")
+                names = {row["provider"] for row in selected}
+                if explicit:
+                    names.add(explicit)
+                if "openrouter" in names and not local_only and self.key_ok("openrouter"):
+                    cfg = providers["openrouter"]
+                    rows.extend(["", "OpenRouter current key (shared counters):",
+                                 *model_limits.openrouter_quota(cfg["url"], os.getenv(cfg["env"], ""))])
+                rows.extend(f"\n{provider} dashboard: {model_limits.PROVIDER_LINKS[provider]}"
+                            for provider in sorted(names & model_limits.PROVIDER_LINKS.keys()))
+                return "\n".join(rows)
+
+            def done(result, error):
+                button.configure(state="normal")
+                display(result if not error else "Could not check model limits.")
+            self.run_bg(job, done)
+
+        button = ttk.Button(controls, text="Check limits", command=refresh)
+        button.pack(side="left", padx=6)
+        ttk.Button(controls, text="Import Gemini limits…", command=import_gemini).pack(side="left")
+        entry.bind("<Return>", lambda _: button.invoke())
+        refresh()
 
     def order_changed(self):
         self.use_order = bool(self.order_var.get())
@@ -524,23 +698,29 @@ class Manager:
         self.run_tests([i for i, e in enumerate(self.entries) if e.get("enabled", True)])
 
     def scan_providers(self):
-        """Discover provider catalogs and make a tiny live request to every returned model.
-
-        This is opt-in because successful requests may consume provider quota or incur cost.
-        Results are diagnostic only and never change the configured model list.
-        """
+        """Check availability and optionally run isolated Work tests on successful endpoints."""
+        from workspace import write_atomic
+        if getattr(self, "_scanning", False):
+            self.say("A provider scan is already running.")
+            return
         self.reload_keys()
         providers = [(n, dict(p)) for n, p in self.providers.items()
-                     if self.key_ok(n)]
+                     if self.key_ok(n) and (not self.app.policy.local_only or p["local"])]
         if not providers:
             self.say("No providers are ready to scan.")
             return
-        if not messagebox.askyesno(
+        include_work = messagebox.askyesnocancel(
                 "Scan providers",
-                "Cherry will list models for every configured provider, then send a tiny test prompt "
-                "to each returned model. This may use API quota or incur small charges. Continue?",
-                parent=self.window):
+                "Include agentic Work tests?\n\n"
+                "Yes — Check availability, then test every available model for file reading, writing, "
+                "error recovery and interpreting test results in a temporary folder.\n\n"
+                "No — Check availability only.\n\n"
+                "Both use API quota and may incur charges. Work adds several requests per model, "
+                "including models outside your saved list.",
+                parent=self.window)
+        if include_work is None:
             return
+        self._scanning = True
         self.say(f"Discovering and testing models from {len(providers)} provider(s)...")
 
         def job():
@@ -557,24 +737,49 @@ class Manager:
             return rows
 
         def done(rows, err):
+            self._scanning = False
             if err:
                 self.say("Provider scan failed: " + short(err, 160))
                 return
             available = [(p, mid) for p, mid, result in rows if result.startswith("ok ")]
             self.tests.update({f"{p}:{mid}": result for p, mid, result in rows})
-            report = ["Provider model scan", "Available means a live test prompt returned successfully.", ""]
-            report.extend(f"{'AVAILABLE' if result.startswith('ok ') else 'UNAVAILABLE':11} {p}: {mid or '(provider)'} — {result}"
-                          for p, mid, result in rows)
-            report += ["", f"{len(available)} available of {sum(bool(mid) for _, mid, _ in rows)} discovered model(s)."]
             path = Path(self.ns["DATA_DIR"]) / "provider_scan.txt"
+            report = provider_report(rows)
             try:
-                path.write_text("\n".join(report) + "\n", encoding="utf-8")
-            except OSError:
-                pass
-            self.say(f"Scan complete: {len(available)} models available. Full results: {path.name}")
-            messagebox.showinfo("Provider model scan", "\n".join(report[:24]) +
-                                ("\n...\nSee ai_workspace_data/provider_scan.txt for all results." if len(report) > 24 else ""),
-                                parent=self.window)
+                write_atomic(path, report)
+            except OSError as exc:
+                messagebox.showwarning("Could not save provider scan", str(exc), parent=self.app)
+            if include_work and available:
+                from work_capability_window import WorkCapabilityWindow
+                known = {(m["provider"], m["id"]): m for m in self.entries}
+                models = [dict(known.get((p, mid), dict(provider=p, id=mid, label=f"{p}: {mid}")))
+                          for p, mid in available]
+
+                def complete(results, stopped):
+                    self._scanning = False
+                    try:
+                        write_atomic(path, provider_report(rows, results, stopped))
+                    except OSError as exc:
+                        message = f"Could not save combined scan: {exc}"
+                    else:
+                        passed = sum(profile["status"] == "passed" for _, profile in results)
+                        message = f"{passed} of {len(results)} tested models passed Work. See {path.name}."
+                    self.say(message)
+                    return message
+
+                window = WorkCapabilityWindow(self.app, self.ns, self.ns["save_settings"],
+                                              models=models, on_complete=complete)
+                if window.models:
+                    self.say(f"{len(available)} available. Running agentic checks…")
+                    window.test_all()
+                    self._scanning = bool(window.token)
+                    return
+                window.destroy()
+            self.say(f"Scan complete: {len(available)} models available.")
+            lines = report.splitlines()
+            messagebox.showinfo("Provider model scan", "\n".join(lines[:24]) +
+                                ("\n...\nSee ai_workspace_data/provider_scan.txt for all results." if len(lines) > 24 else ""),
+                                parent=self.window if self.alive() else self.app)
         self.run_bg(job, done)
 
     # ------------------------------------------------------------ add / edit dialogs
@@ -818,6 +1023,11 @@ def install(ns):
 
     def send(app):
         text = app.inp.get("1.0", "end").strip()
+        parts = text.split(maxsplit=1)
+        if parts and parts[0].lower() == "/limit":
+            app.inp.delete("1.0", "end")
+            mgr.show_limits(parts[1] if len(parts) > 1 else "")
+            return
         if text.lower() in ("/models", "/model"):
             app.inp.delete("1.0", "end")
             mgr.open()

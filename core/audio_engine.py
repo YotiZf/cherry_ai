@@ -17,12 +17,14 @@ import queue
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 
-AUDIO_EXT = {'.mp3', '.wav', '.m4a', '.flac', '.ogg', '.oga', '.opus', '.aac', '.wma',
-             '.mp4', '.mkv', '.webm', '.mov', '.amr'}
+VIDEO_EXT = {'.mp4', '.m4v', '.mkv', '.webm', '.mov', '.avi', '.wmv', '.mpeg', '.mpg', '.3gp'}
+AUDIO_EXT = VIDEO_EXT | {'.mp3', '.wav', '.m4a', '.flac', '.ogg', '.oga', '.opus', '.aac', '.wma',
+                         '.amr', '.aiff', '.aif', '.ac3'}
 MODEL_CHOICES = ['tiny', 'base', 'small', 'medium', 'large-v3-turbo']
 DIARIZATION_MODEL = 'pyannote/speaker-diarization-community-1'
 DEVICE, COMPUTE = 'cpu', 'int8'          # use 'cuda' / 'float16' if you have an NVIDIA GPU
@@ -101,7 +103,13 @@ def _decode_with_av(path):
         container.close()
     if not chunks:
         return np.zeros(0, dtype=np.float32)
-    return np.concatenate(chunks).astype(np.float32) / 32768.0
+    pcm = np.empty(sum(chunk.size for chunk in chunks), dtype=np.float32)
+    offset = 0
+    for chunk in chunks:
+        pcm[offset:offset + chunk.size] = chunk
+        offset += chunk.size
+    pcm /= 32768.0
+    return pcm
 
 
 def decode(path):
@@ -116,22 +124,24 @@ def decode(path):
 
 
 def transcribe_file(path, model_name='small', language=None, on_progress=None, words=False,
-                    on_segment=None, on_status=None, should_stop=None, conservative=False, hint=None):
+                    on_segment=None, on_status=None, should_stop=None, conservative=False, hint=None, keep_audio=True):
     """Decode once, transcribe, and keep the audio array for the speaker step."""
     say = on_status or (lambda t: None)
     stop = should_stop or (lambda: False)
-    say('Decoding audio ...')
-    audio = decode(path)
-    if stop():
-        raise Stopped()
     say('Loading the transcription model (the first time this downloads it) ...')
     model = get_model(model_name)
+    if stop():
+        raise Stopped()
+    say('Extracting audio from video ...' if Path(path).suffix.lower() in VIDEO_EXT else 'Decoding audio ...')
+    audio = decode(path)
     if stop():
         raise Stopped()
     say('Transcribing ...')
     segments, info = model.transcribe(audio, language=language, beam_size=1, initial_prompt=hint or None, vad_filter=not conservative,
                                       word_timestamps=words)
     duration = float(getattr(info, 'duration', 0) or 0) or len(audio) / 16000.0
+    if not keep_audio:
+        audio = None
     if on_progress:
         on_progress(0.0, duration)
     segs = []
@@ -143,7 +153,7 @@ def transcribe_file(path, model_name='small', language=None, on_progress=None, w
             w = [(x.start, x.end, x.word) for x in (getattr(seg, 'words', None) or [])]
             segs.append({'start': seg.start, 'end': seg.end, 'text': text, 'words': w})
             if on_segment:
-                on_segment({'start': seg.start, 'end': seg.end, 'text': text})
+                on_segment({'start': seg.start, 'end': seg.end, 'text': text, 'words': w})
         if on_progress:
             on_progress(min(seg.end, duration), duration)
     if on_progress:
@@ -309,14 +319,30 @@ def analyze(path, model_name='small', language=None, label_speakers=False, num_s
     """Transcribe, optionally label speakers. Never fails just because the speaker step fails."""
     callbacks = dict(status=on_status, progress=on_progress, segment=on_segment, step=on_step)
     request = dict(stage="Transcription", path=str(path), model=model_name, language=language,
-                   words=bool(label_speakers and token), conservative=False, hint=hint)
-    try:
-        res = _run_stage(request, callbacks, should_stop)
-    except WorkerExited:
+                   words=True, conservative=False, hint=hint)
+    smaller = {"large-v3-turbo": "small", "medium": "small", "small": "base", "base": "tiny"}
+    while True:
+        if should_stop and should_stop():
+            raise Stopped()
+        try:
+            res = _run_stage(request, callbacks, should_stop)
+            break
+        except WorkerExited:
+            if request["conservative"]:
+                raise
+            request.update(words=False, conservative=True)
+            retry = "without voice detection or word alignment"
+        except RuntimeError as exc:
+            message = str(exc).casefold()
+            if not any(marker in message for marker in ("failed to allocate", "out of memory", "memoryerror", "bad_alloc", "cannot allocate memory")):
+                raise
+            model = smaller.get(request["model"])
+            if model is None:
+                raise RuntimeError("Not enough memory to transcribe. Close other models or split the recording.") from exc
+            request.update(model=model)
+            retry = f"with the smaller {model} model (insufficient memory)"
         if on_status:
-            on_status("Retrying transcription without voice detection or word alignment ...")
-        request.update(words=False, conservative=True)
-        res = _run_stage(request, callbacks, should_stop)
+            on_status(f"Retrying transcription {retry} ...")
     turns, warning = None, ''
     if label_speakers and res['segs']:
         if on_transcribed:
@@ -334,8 +360,181 @@ def analyze(path, model_name='small', language=None, label_speakers=False, num_s
             warning = f'Speaker labels skipped: {e}'
     res.pop('audio', None)
     res['lines'], res['speakers'] = make_lines(res, turns)
+    if request["model"] != model_name:
+        warning = f"Used {request['model']} instead of {model_name} due to limited memory. {warning}".strip()
     res['warning'] = warning
     return res
+
+
+def subtitle_segments(segments):
+    """Use word boundaries and leave silent gaps between subtitle cues."""
+    cues = []
+    for segment in segments:
+        words = segment.get("words") or []
+        if not words:
+            cues.append(dict(segment))
+            continue
+        current = None
+        for start, end, text in words:
+            if not text.strip() or end <= start:
+                continue
+            if current and (start - current["end"] >= 0.6 or end - current["start"] > 6
+                            or len(current["text"]) + len(text) > 84):
+                cues.append(current)
+                current = None
+            if current is None:
+                current = dict(start=start, end=end, text=text.lstrip())
+            else:
+                current["text"] += text
+                current["end"] = end
+        if current:
+            cues.append(current)
+    return cues
+
+
+def build_srt(segments, translate=None, *, avoid_text_in=None):
+    """Translate only cue text, keeping the original Whisper timings."""
+    def stamp(ms):
+        seconds, millis = divmod(ms, 1000)
+        minutes, seconds = divmod(seconds, 60)
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours:02}:{minutes:02}:{seconds:02},{millis:03}"
+
+    segments = subtitle_segments(segments)
+    cues = []
+    for offset in range(0, len(segments), 20):
+        batch = segments[offset:offset + 20]
+        texts = {str(i): seg["text"] for i, seg in enumerate(batch, offset + 1)}
+        if translate:
+            answer = translate(json.dumps(texts, ensure_ascii=False)).strip()
+            if answer.startswith("```") and answer.endswith("```"):
+                answer = "\n".join(answer.splitlines()[1:-1])
+            translated = json.loads(answer)
+            if not isinstance(translated, dict) or translated.keys() != texts.keys():
+                raise ValueError("The translation did not include every subtitle. Try another chat model.")
+            texts = translated
+        for i, seg in enumerate(batch, offset + 1):
+            line = texts[str(i)]
+            if not isinstance(line, str) or not line.strip():
+                raise ValueError(f"Subtitle {i} has no text.")
+            start = max(0, round(seg["start"] * 1000))
+            end = max(start + 1, round(seg["end"] * 1000))
+            cues.append((start, end, ' '.join(line.split())))
+    if avoid_text_in:
+        from video_captions import positioned_subtitles
+        return positioned_subtitles(avoid_text_in, cues)
+    return "\n".join(f"{i}\n{stamp(start)} --> {stamp(end)}\n{text}\n"
+                     for i, (start, end, text) in enumerate(cues, 1))
+
+
+def create_subtitles(root, path, *, recursive=True, model_name='small', language=None,
+                     report=None, should_stop=None):
+    """Create missing original-language SRT sidecars inside an approved work directory."""
+    from local_agent_engine import SKIP_DIRS, protected_name
+    from worknow import task_path
+
+    root = Path(root).resolve(strict=True)
+    selected = task_path(root, path)
+    if model_name not in MODEL_CHOICES:
+        raise ValueError(f"Unknown transcription model: {model_name}")
+    if not selected.is_dir() and not (selected.is_file() and selected.suffix.lower() in VIDEO_EXT):
+        raise ValueError(f"Choose a video or an existing folder: {selected}")
+    language = None if language in (None, '', 'auto') else language
+    stop = should_stop or (lambda: False)
+    say = report or (lambda msg: None)
+    saved, skipped, failed = [], [], []
+
+    def scan_error(exc):
+        failed.append(str(exc))
+
+    single = selected.is_file()
+    start_dir = selected.parent if single else selected
+    for folder, dirs, names in os.walk(start_dir, onerror=scan_error):
+        if stop():
+            break
+        directory = Path(folder)
+        if directory.resolve() != directory:
+            dirs.clear()
+            continue
+        dirs[:] = sorted(d for d in dirs if recursive and not single and d.lower() not in SKIP_DIRS
+                         and not protected_name(d) and (directory / d).resolve() == directory / d)
+        videos = sorted(name for name in names if Path(name).suffix.lower() in VIDEO_EXT and not protected_name(name))
+        stems = {}
+        video_names = {os.path.normcase(name) for name in videos}
+        for name in videos:
+            stem = os.path.normcase(Path(name).stem)
+            stems[stem] = stems.get(stem, 0) + 1
+        for name in videos:
+            if stop():
+                break
+            src = directory / name
+            if single and src != selected:
+                continue
+            stem = os.path.normcase(src.stem)
+            # A directory can contain clip.mp4, clip.mov and even clip.mp4.mkv.
+            basename = name if stems[stem] > 1 or stem in video_names else src.stem
+            rel = (directory / (basename + '.srt')).relative_to(root)
+            try:
+                src = task_path(root, src.relative_to(root))
+                dest = task_path(root, rel)
+                if os.path.lexists(dest):
+                    skipped.append(f"{dest} (already exists)")
+                    continue
+                before = src.stat()
+                say(f"Transcribing {src.relative_to(root)}…")
+                result = analyze(src, model_name=model_name, language=language, should_stop=stop,
+                                 on_status=lambda msg: say(f"{name}: {msg}"))
+                if stop():
+                    break
+                if not result['segs']:
+                    failed.append(f"{src} (no speech detected)")
+                    continue
+                content = build_srt(result['segs'])
+                after = task_path(root, src.relative_to(root)).stat()
+                if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+                    raise ValueError("Video changed during transcription. Run the task again.")
+                dest = task_path(root, rel)
+                fd, temp_name = tempfile.mkstemp(dir=dest.parent, prefix=".cherry-subtitles-")
+                temp_path = Path(temp_name)
+                try:
+                    with os.fdopen(fd, 'w', encoding='utf-8', newline='') as stream:
+                        stream.write(content)
+                    if stop():
+                        break
+                    task_path(root, rel)
+                    # Atomically publish without replacing a sidecar created while transcribing.
+                    if os.name == 'nt':
+                        os.rename(temp_path, dest)
+                    else:
+                        os.link(temp_path, dest)
+                finally:
+                    temp_path.unlink(missing_ok=True)
+                saved.append(str(dest))
+            except FileExistsError:
+                skipped.append(f"{root / rel} (already exists)")
+            except Stopped:
+                return _subtitle_report(saved, skipped, failed, stopped=True)
+            except (OSError, RuntimeError, ValueError) as exc:
+                failed.append(f"{src}: {exc}")
+    return _subtitle_report(saved, skipped, failed, stopped=stop())
+
+
+class SubtitleReport(str):
+    """Keep sidecar paths separate from user-facing progress text."""
+
+
+def _subtitle_report(saved, skipped, failed, stopped):
+    result = [f"{'Stopped' if stopped else 'Finished'}. Saved {len(saved)} subtitle file(s), "
+              f"skipped {len(skipped)}, failed {len(failed)}."]
+    if not (saved or skipped or failed or stopped):
+        result.append("No supported videos were found.")
+    for label, paths in (("Saved", saved), ("Skipped", skipped), ("Failed", failed)):
+        if paths:
+            result.append(f"**{label}**\n\n" + "\n".join(f"- {p}" for p in paths))
+    report = SubtitleReport("\n\n".join(result))
+    report.saved = tuple(saved)
+    report.failed = tuple(failed)
+    return report
 
 
 def build_text(res, name):

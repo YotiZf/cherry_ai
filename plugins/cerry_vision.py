@@ -13,8 +13,6 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog
 
-from PIL import Image, ImageGrab, ImageOps       # ImportError here is reported by cerri_extensions
-
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 AUDIO_TYPES = "*.wav *.mp3 *.m4a *.ogg *.flac *.webm *.mp4 *.mpeg *.mpga"
 MAX_SIDE = 1568            # larger images are scaled down before sending
@@ -48,6 +46,7 @@ def load_config(path):
 
 def save_image(folder, img, stem="img"):
     """Scale, flatten transparency and store an image. Returns the saved Path."""
+    from PIL import Image, ImageOps
     img = ImageOps.exif_transpose(img)
     if img.mode in ("RGBA", "LA", "P"):
         rgba = img.convert("RGBA")
@@ -88,6 +87,7 @@ def with_images(message, urls):
 
 def clipboard_items():
     """Images (PIL) or image file paths currently on the clipboard."""
+    from PIL import ImageGrab
     try:
         data = ImageGrab.grabclipboard()
     except Exception:
@@ -122,6 +122,8 @@ def install(ns):
         mid = m["id"].lower()
         return m["id"] in cfg["vision_ids"] or any(h in mid for h in VISION_HINTS)
 
+    ns["work_is_vision"] = is_vision
+
     def offline(app):
         ext = getattr(app, "ext_offline", None)
         return bool(app.policy.local_only or (ext is not None and ext.get()))
@@ -151,6 +153,7 @@ def install(ns):
             frame = ttk.Frame(app._cv_chips)
             frame.pack(side="left", padx=3)
             try:
+                from PIL import Image
                 im = Image.open(item["path"])
                 im.thumbnail((48, 48))
                 photo = ImageTk.PhotoImage(im)
@@ -175,6 +178,7 @@ def install(ns):
             return False
         try:
             if isinstance(item, Path):
+                from PIL import Image
                 stem = item.stem
                 img = Image.open(item)
                 img.load()
@@ -204,6 +208,7 @@ def install(ns):
 
     def grab_screen(app, then=None):
         """Hide Cerry for a moment, capture the whole screen, bring Cerry back."""
+        from PIL import ImageGrab
         app.withdraw()
         app.update()
         time.sleep(0.3)
@@ -374,7 +379,12 @@ def install(ns):
         orig_convo = App.handle_convo_text
 
         def handle_convo_text(app, text):
-            if cfg.get("voice_screen", True) and SCREEN_RE.search(text) and usable_vision_models(app):
+            agent = getattr(app, "local_agent", None)
+            work = agent and (getattr(app, "work_mode", False)
+                              or getattr(getattr(app, "token", None), "work_directions", None) and app.busy
+                              or agent.armed_chat == (app.ws.dir, app.chat["id"])
+                              or re.match(r"^(?:cherry[, ]+)?(?:slash\s+|/)?work\s*now\b", text, re.I))
+            if not work and cfg.get("voice_screen", True) and SCREEN_RE.search(text) and usable_vision_models(app):
                 grab_screen(app)
             orig_convo(app, text)
         App.handle_convo_text = handle_convo_text
@@ -382,7 +392,7 @@ def install(ns):
     # ---------------- choose an image-capable model ----------------
     orig_run = streaming.run_chat
 
-    def run_chat(order, messages, get_client, token, policy, on_status=None, on_delta=None):
+    def run_chat(order, messages, get_client, token, policy, on_status=None, on_delta=None, **options):
         if any(isinstance(m.get("content"), list) for m in messages):
             usable = [m for m in order if is_vision(m)]
             if not usable:
@@ -390,6 +400,6 @@ def install(ns):
             if on_status and usable[0] is not order[0]:
                 on_status(f"{order[0]['label']} cannot read images - trying {usable[0]['label']}.")
             order = usable
-        return orig_run(order, messages, get_client, token, policy, on_status, on_delta)
+        return orig_run(order, messages, get_client, token, policy, on_status, on_delta, **options)
 
     streaming.run_chat = run_chat

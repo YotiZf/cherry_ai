@@ -3,7 +3,7 @@ Enable cerry_unlink in plugins.json. Use Unlink folder or /unlink.
 Previously quoted text in chats, cached extractions and saved memories are not erased.
 """
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import messagebox
 
 ORDER = 95
 
@@ -32,9 +32,9 @@ def install(ns):
     def active(index, excluded=()):
         return original_active(index, excluded_for(index, excluded))
 
-    def reindex(app):
+    def reindex(app, *args, **kwargs):
         app.ws.index._unlink_owner = app.ws
-        return original_reindex(app)
+        return original_reindex(app, *args, **kwargs)
 
     def unlink(app):
         if getattr(app, 'busy', False):
@@ -62,10 +62,7 @@ def install(ns):
     def init(app, *args, **kwargs):
         original_init(app, *args, **kwargs)
         app.ws.index._unlink_owner = app.ws
-        parent = app.ws_box.master
-        columns = [int(w.grid_info().get('column', 0)) for w in parent.grid_slaves(row=1)]
-        ttk.Button(parent, text='Unlink folder', command=lambda: unlink(app)).grid(
-            row=1, column=max(columns, default=0) + 1, padx=2)
+        app.sidebar.documents.add_command(label="Disconnect linked folder…", command=lambda: unlink(app))
         app._unlink_folder = lambda: unlink(app)
 
     def send(app):

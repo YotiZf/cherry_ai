@@ -1,11 +1,17 @@
 # Core app, chat providers, document handling, and common plugins
 python-dotenv
 httpx
+ddgs
+tavily-python
 openai
 beautifulsoup4
 Pillow
+tkinterdnd2
+pywin32; sys_platform == "win32"
 matplotlib
 python-docx
+openpyxl
+python-pptx
 pypdf
 pdfplumber
 reportlab
@@ -13,6 +19,8 @@ reportlab
 # Voice recording, local transcription, and local Piper speech output
 numpy
 sounddevice
+PyAudioWPatch>=0.2.12.7; sys_platform == "win32"
+imageio-ffmpeg; sys_platform == "win32"
 faster-whisper
 piper-tts
 lingua-language-detector

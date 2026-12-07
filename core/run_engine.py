@@ -13,6 +13,7 @@ import glob
 import io
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -109,8 +110,19 @@ def run_process(lang, code, outdir, cfg, should_stop=lambda: False):
         script = scripts / f"{stem}_{n}{EXT[lang]}"
         n += 1
     script.write_text(code, encoding="utf-8", newline="\n")
+    return run_file(lang, script, outdir, cfg, should_stop)
+
+
+def run_file(lang, script, outdir, cfg, should_stop=lambda: False):
+    """Run an existing, reviewed file in its task directory."""
     if lang == "py":
         cmd = [python_exe(cfg.get("python", "")), str(script)]
+    elif lang == "matlab":
+        executable = cfg.get("matlab") or shutil.which("matlab")
+        if not executable:
+            return {"lang": lang, "error": "MATLAB was not found. Add it to PATH or set matlab in run.json.",
+                    "script": str(script)}
+        cmd = [executable, "-batch", "run('" + str(script).replace("'", "''") + "')"]
     else:
         rscript = find_rscript(cfg.get("rscript", ""))
         if not rscript:

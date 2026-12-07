@@ -352,12 +352,6 @@ def install(ns):
             export_dialog(app, i)
 
     # ---------- links under each reply + keeping the selection ----------
-    def offset(w, index):
-        res = w.count("1.0", index, "chars")          # a number, or a tuple holding one, depending on the Python version
-        if isinstance(res, (tuple, list)):
-            res = res[0] if res else 0
-        return int(res or 0)
-
     def add_links(app):
         w = app.chat_w
         w.config(state="normal")
@@ -367,11 +361,11 @@ def install(ns):
             r = w.tag_ranges(f"br{i}")
             if not r:
                 continue
-            pos = offset(w, r[1])
+            pos = r[1]
             for label, tag, fn in (("  📋 copy", f"cp{i}", lambda i=i: copy_message(app, i)),
                                    ("  ⬇ export", f"ex{i}", lambda i=i: export_dialog(app, i))):
-                w.insert(f"1.0+{pos}c", label, ("link", tag))
-                pos += len(label)
+                w.insert(pos, label, ("link", tag))
+                pos = w.tag_ranges(tag)[-1]
                 w.tag_bind(tag, "<Button-1>", lambda e, fn=fn: fn())
                 w.tag_bind(tag, "<Enter>", lambda e: w.config(cursor="hand2"))
                 w.tag_bind(tag, "<Leave>", lambda e: w.config(cursor=""))
@@ -418,21 +412,24 @@ def install(ns):
     def render_chat(app, *a, **k):
         w = app.chat_w
         dragging = app._ex_drag_at is not None and time.time() - app._ex_drag_at < DRAG_TIMEOUT
-        if dragging and app.live is not None:
+        if dragging and app.live is not None and not getattr(App, "_cc_installed", False):
             app._ex_skipped = True                    # do not redraw under the mouse while the user is selecting
             return None
         selection = None
         try:
             ranges = w.tag_ranges("sel")
             if ranges:
-                selection = (offset(w, ranges[0]), offset(w, ranges[1]))
+                selection = (*map(str, ranges), w.get(*ranges))
         except tk.TclError:
             pass
         result = orig_render(app, *a, **k)
         try:
             add_links(app)
+            w.tag_raise("sel")
             if selection:
-                w.tag_add("sel", f"1.0+{selection[0]}c", f"1.0+{selection[1]}c")
+                start, end, text = selection
+                if w.get(start, end) == text:
+                    w.tag_add("sel", start, end)
         except tk.TclError:
             pass
         return result

@@ -2,13 +2,15 @@
 Enable cerry_chat_memory alongside cerry_memory, cerry_docs and cerry_ingest.
 New text-document attachments are chat-local, not copied into workspace/documents.
 Existing workspace documents remain shared. /chatmemory opens settings; /chatnote TEXT saves a note.
-No model calls are made by this plugin. Retrieval uses local word matching.
+Retrieval uses local word matching. Optional thorough scans create reusable AI study notes.
 Cross-chat access is OFF by default; each chat also has a publish switch.
 Supported attach formats: text PDF, DOCX, TXT, MD, TEX, HTML, CSV, JSON, PY.
 Image/audio/scanned-document processing is not started here; existing extracted text
 can be used if doc_manager.read_full_text can read it. Existing vision plugins remain installed.
 """
 import hashlib
+import queue
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import re
@@ -73,23 +75,26 @@ class Store:
             raise ValueError('Unsafe attachment path')
         return path
 
-    def add(self, source):
+    def add(self, source, reuse=False):
         source = Path(source)
-        if source.suffix.lower() not in EXTENSIONS:
-            raise ValueError('Unsupported text-document type: '+source.suffix)
         if source.stat().st_size > 30*1024*1024:
             raise ValueError('File exceeds 30 MB')
         data = self.load()
-        digest = hashlib.sha256(source.read_bytes()).hexdigest()
-        if any(f.get('digest')==digest for f in data['files']):
-            return False
+        with source.open('rb') as stream:
+            hasher = hashlib.sha256()
+            for block in iter(lambda: stream.read(1024*1024), b''):
+                hasher.update(block)
+        digest = hasher.hexdigest()
+        existing=next((f for f in data['files'] if f.get('digest')==digest),None)
+        if existing:
+            return self.resolve(existing) if reuse else False
         name = uuid.uuid4().hex + source.suffix.lower()
         target = self.root/'documents'/name
         target.parent.mkdir(parents=True,exist_ok=True)
         shutil.copy2(source,target)
         data['files'].append(dict(name=source.name, stored='documents/'+name,digest=digest))
         self.save(data)
-        return True
+        return target
 
     def remove(self, digest):
         data = self.load()
@@ -102,6 +107,8 @@ class ChatMemory:
     def __init__(self, app, ns):
         self.app,self.ns=app,ns
         self.cache={}
+        self.pending=set()
+        self.reader=ThreadPoolExecutor(max_workers=1,thread_name_prefix="chat-documents")
         self.window=None
         self.last_sources=[]
 
@@ -119,41 +126,129 @@ class ChatMemory:
         self.app.ws.save_chat(self.app.chat)
         self.app.refresh_chat_list()
 
-    def attach(self):
+    def attach(self, paths=None):
         if self.app.busy:
             self.app.status.set('Wait for the current reply to finish before attaching files.')
             return
-        paths=filedialog.askopenfilenames(parent=self.app,title='Attach documents to THIS chat',
-            filetypes=[('Text documents','*.pdf *.docx *.txt *.md *.tex *.html *.htm *.csv *.tsv *.json *.py')])
-        self.import_paths(paths)
+        if paths is None:
+            paths=filedialog.askopenfilenames(parent=self.app,title='Attach documents to THIS chat',
+                filetypes=[('All files','*.*')])
+        from audio_engine import AUDIO_EXT
+        media = [p for p in paths if Path(p).suffix.lower() in AUDIO_EXT]
+        if media:
+            if hasattr(self.app, '_aud_panel'):
+                self.persist_chat()
+                self.app._aud_panel.options['add'](media)
+                self.app._aud_panel.open()
+            else:
+                self.app.show('Enable the Audio plugin to analyze audio and video attachments.')
+        self.import_paths([p for p in paths if p not in media])
 
     def import_paths(self, paths):
-        count=0
+        if not paths:
+            return
+        store=self.store()
+        jobs=[]
         for path in paths:
             try:
-                if self.store().add(path):
-                    count+=1
+                target=store.add(path,reuse=True)
+                if target not in self.pending and not any(p==target for _,p in jobs):
+                    jobs.append((Path(path).name, target))
             except Exception as e:
                 self.app.show('Could not attach '+Path(path).name+': '+str(e))
-        if count:
+        if jobs:
             self.persist_chat()
-            self.app.show('%d document(s) attached to this chat only. They remain available after switching chats or restarting.'%count)
+            self.app.show('Preparing attachments: '+', '.join(name for name,_ in jobs))
+            events=queue.Queue()
+            def prepare(name,target):
+                try:
+                    text=self.text(target, strict=True)
+                    if not text.strip():
+                        raise ValueError('No readable text. The original is attached.')
+                    note='Ready: '+name
+                except Exception as exc:
+                    note=f'{name}: stored, but unavailable for questions. {exc}'
+                events.put((target,note))
+            for name,target in jobs:
+                self.pending.add(target)
+                self.reader.submit(prepare,name,target)
+            def poll():
+                while not events.empty():
+                    target,note=events.get()
+                    self.pending.discard(target)
+                    if self.store().root==store.root:
+                        self.app.show(note)
+                if any(target in self.pending for _,target in jobs):
+                    self.app.after(150,poll)
+            self.app.after(150,poll)
 
-    def text(self, path):
+    def text(self, path, strict=False):
         try:
             stat=path.stat()
             key=(str(path),stat.st_mtime_ns,stat.st_size)
-            if key not in self.cache:
-                if path.suffix.lower() in {'.txt','.md','.tex','.csv','.tsv','.json','.py','.html','.htm'}:
-                    text=path.read_text(encoding='utf-8',errors='replace')
-                else:
+            if key not in self.cache or (strict and not self.cache[key]):
+                if path.suffix.lower() in {'.pdf', '.docx', '.png', '.jpg', '.jpeg', '.bmp', '.webp', '.tif', '.tiff', '.gif'}:
                     import doc_manager
-                    text=doc_manager.read_full_text(path) or ''
+                    sidecar=path.with_name(path.name+'.ocr.txt')
+                    if sidecar.exists():
+                        text=sidecar.read_text(encoding='utf-8')
+                    else:
+                        pages,status,note=doc_manager.extract_pages(path)
+                        text='\n'.join(t for _,t in pages)
+                        image=path.suffix.lower() not in {'.pdf','.docx'}
+                        if strict and not text.strip() and (image or (path.suffix.lower()=='.pdf' and status=='empty')):
+                            from ingest_engine import OCR, render_pdf_pages
+                            ocr=OCR()
+                            if not ocr.setup():
+                                raise ValueError(ocr.problem)
+                            if image:
+                                from PIL import Image
+                                with Image.open(path) as img:
+                                    text=ocr.read(img)
+                            else:
+                                from pypdf import PdfReader
+                                count=min(80,len(PdfReader(str(path)).pages))
+                                text='\n'.join(ocr.read(img) for _,img in render_pdf_pages(path,range(1,count+1)))
+                            if text.strip():
+                                atomic(sidecar,text[:250000])
+                        elif not text.strip() and strict:
+                            raise ValueError(note)
+                elif path.suffix.lower()=='.xlsx':
+                    from openpyxl import load_workbook
+                    book=load_workbook(path,read_only=True,data_only=True)
+                    try:
+                        rows=[]
+                        size=0
+                        for sheet in book:
+                            rows.append(sheet.title)
+                            for row in sheet.values:
+                                line='\t'.join('' if cell is None else str(cell) for cell in row)
+                                rows.append(line)
+                                size+=len(line)+1
+                                if size>=250000: break
+                            if size>=250000: break
+                        text='\n'.join(rows)
+                    finally:
+                        book.close()
+                elif path.suffix.lower()=='.pptx':
+                    from pptx import Presentation
+                    text='\n'.join(shape.text for slide in Presentation(path).slides
+                                   for shape in slide.shapes if shape.has_text_frame)
+                else:
+                    with path.open('rb') as stream:
+                        raw=stream.read(1000000)
+                    if raw.startswith((b'\xff\xfe',b'\xfe\xff')):
+                        text=raw.decode('utf-16',errors='replace')
+                    else:
+                        import codecs
+                        text='' if b'\x00' in raw else codecs.getincrementaldecoder('utf-8-sig')().decode(raw)
                 if len(self.cache)>80:
                     self.cache.clear()
                 self.cache[key]=text[:250000]
             return self.cache[key]
         except Exception:
+            if strict:
+                raise
             return ''
 
     def excerpts(self, store, query, title, current=False):
@@ -161,14 +256,28 @@ class ChatMemory:
         if not data.get('enabled',True):
             return []
         found=[]
+        q_words=words(query)
+        q_lower=query.lower()
+        notes_path = store.root / 'document_memory.sqlite3'
+        doc_mem = None
+        if notes_path.exists():
+            from document_memory import DocumentMemory
+            doc_mem = DocumentMemory(notes_path)
         # Bounded work on the UI thread: at most 20 attached documents, 250k characters each.
-        for entry in data['files'][:20]:
+        for entry in reversed(data['files'][-20:]):
             text=self.text(store.resolve(entry))
             if not text:
                 continue
+            if doc_mem is not None:
+                notes = doc_mem.study_notes(['chat/' + store.resolve(entry).name])
+                if notes:
+                    text += '\n\nSaved AI study notes (verify against source):\n' + notes[0]['text']
             chunks=[text[i:i+1600] for i in range(0,len(text),1400)]
-            ranked=sorted(((score(query,t),t) for t in chunks),key=lambda x:-x[0])
-            named=entry['name'].lower() in query.lower()
+            def _score(chunk):
+                terms = words(chunk)
+                return sum(min(n, terms.get(t, 0)) for t, n in q_words.items()) / math.sqrt(1 + len(terms))
+            ranked=sorted(((_score(t),t) for t in chunks),key=lambda x:-x[0])
+            named=entry['name'].lower() in q_lower
             if current or named or (ranked and ranked[0][0]>0):
                 chosen=[t for s,t in ranked[:2] if s>0]
                 if not chosen and current:
@@ -222,6 +331,24 @@ class ChatMemory:
         self.persist_chat()
         self.app.show('Saved to this chat\'s notes only.')
 
+    def scan_documents(self, store, selected=None):
+        from types import SimpleNamespace
+        from doc_manager import DocumentIndex
+        from document_memory import DocumentMemory
+        entries = store.load()['files']
+        if not entries:
+            return messagebox.showinfo('Scan chat documents', 'Attach documents to this chat first.', parent=self.window)
+        sources = [('chat', store.root / 'documents')]
+        memory = DocumentMemory(store.root / 'document_memory.sqlite3')
+        index = DocumentIndex(memory, sources)
+        keys = {'chat/' + store.resolve(e).name for e in entries}
+        def reindex(selected_keys=None):
+            index.build(sources, selected_keys=keys if selected_keys is None else selected_keys & keys)
+            index.records = [record for record in index.records if record.key in keys]
+        target = SimpleNamespace(name='Chat documents', index=index, excluded=set(), reindex=reindex)
+        chosen = {'chat/' + store.resolve(e).name for e in entries if selected and e['digest'] in selected}
+        self.app.choose_document_scan(selected_keys=chosen, document_workspace=target)
+
     def panel(self):
         # Bind window to the chat that opened it, never whichever chat is selected at Save time.
         store=self.store()
@@ -245,8 +372,8 @@ class ChatMemory:
         notes=scrolledtext.ScrolledText(frame,height=9,wrap='word')
         notes.pack(fill='both',expand=True)
         notes.insert('1.0',data.get('notes',''))
-        ttk.Label(frame,text='Attached documents (first 20 searched; move larger libraries into the workspace):').pack(anchor='w',pady=(10,3))
-        tree=ttk.Treeview(frame,columns=('name',),show='headings',height=6)
+        ttk.Label(frame,text='Attached documents (latest 20 searched; move larger libraries into the workspace):').pack(anchor='w',pady=(10,3))
+        tree=ttk.Treeview(frame,columns=('name',),show='headings',height=6,selectmode='extended')
         tree.heading('name',text='Document')
         tree.pack(fill='x')
         for entry in data['files']:
@@ -288,8 +415,14 @@ class ChatMemory:
             win.destroy()
 
         ttk.Button(row,text='Detach selected',command=detach).pack(side='left')
+        tree.bind('<Delete>',lambda event: (detach(), 'break')[1])
         ttk.Button(row,text='Share selected with workspace...',command=share).pack(side='left',padx=6)
         ttk.Button(row,text='Save',command=save).pack(side='right')
+        scanrow = ttk.Frame(frame)
+        scanrow.pack(fill='x', pady=(0, 8))
+        ttk.Button(scanrow, text='Scan selected / all chat documents…',
+                   command=lambda: self.scan_documents(store, set(tree.selection()))).pack(side='left')
+        ttk.Label(scanrow, text='Select files with Ctrl or Shift.').pack(side='left', padx=8)
         ttk.Label(frame,wraplength=800,text='Cross-chat content is retrieved locally and included in normal model requests. '
             'Assistant statements are not verified evidence. No extra model calls or automatic memory summaries are made. '
             'Your existing global/workspace auto-memory settings remain independent.').pack(anchor='w')
@@ -313,12 +446,12 @@ def install(ns):
         files = app.sidebar.tool_row("Files and images")
         ttk.Button(files, text="Import workspace files...", command=lambda: original_attach(app)).pack()
 
-    def attach(app):
+    def attach(app, paths=None):
         # The core Attach files button is constructed using this method during build_ui.
         cm=getattr(app,'_chat_memory',None)
         if cm is not None:
-            return cm.attach()
-        return original_attach(app)
+            return cm.attach(paths)
+        return original_attach(app, paths)
 
     def build(app,user_text,base):
         msgs,ev=original_build(app,user_text,base)
@@ -375,6 +508,10 @@ def install(ns):
 
     def send(app):
         text=app.inp.get('1.0','end').strip()
+        cm=getattr(app,'_chat_memory',None)
+        if cm and cm.pending and any(cm.store().root in path.parents for path in cm.pending):
+            app.status.set('Preparing attachments for this chat. Send your message when they are ready.')
+            return
         if not app.busy and text.lower()=='/chatmemory':
             app.inp.delete('1.0','end')
             app._chat_memory.panel()

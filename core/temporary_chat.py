@@ -91,6 +91,8 @@ class TemporaryChat(tk.Toplevel):
         else:
             self.messages.append({"role": "assistant", "content": answer})
             self.append(label, answer)
+            if answer:
+                self.master.notify_reply(self, answer)
         self.status.configure(text="Temporary chat")
 
     def destroy(self):

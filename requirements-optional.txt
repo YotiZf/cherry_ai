@@ -1,7 +1,5 @@
 # Optional extras used by specialist plugins or generated scripts.
 # Install only the packages for the features you enable.
-ddgs
-tavily-python
 pytesseract
 curl_cffi
 playwright

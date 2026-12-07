@@ -15,13 +15,11 @@ import tkinter as tk
 from tkinter import ttk
 
 ORDER = 90          # outermost wrapper of render_chat, so it can skip the work of the wrappers below it
-SPEEDS = {"Instant": 0, "Fast": 100, "Medium": 50, "Slow": 30, "Very slow": 18}   # characters per second
-DEFAULT = "Fast"
-TICK_MS = 80
+SPEEDS = {"Instant": 0, "Fast": 250, "Medium": 80, "Slow": 40, "Very slow": 20}   # characters per second
+DEFAULT = "Instant"
+TICK_MS = 30
 CATCH_UP_SECONDS = 8        # if the model is far ahead, the display speeds up to catch up within about this time
 MAX_HOLD_SECONDS = 25       # never delay the end of an answer longer than this
-DRAG_TIMEOUT = 30           # same value as cerry_export: do not redraw under the mouse while text is being selected
-MARK = "cc_live"
 
 
 class HoldQueue(queue.Queue):
@@ -98,85 +96,79 @@ def install(ns):
                 app._cc_shown = min(float(full), app._cc_shown + speed * TICK_MS / 1000.0)
                 if int(app._cc_shown) != before:
                     app.render_chat(keep_view="auto")
+        if (app._cc_deferred is not None and app._cc_deferred is app.chat
+                and not app._cc_mouse_down and not app.chat_w.tag_ranges("sel")
+                and app.chat_w.yview()[1] >= 0.99999):
+            app.render_chat(keep_view="auto")
+        away = (live is not None or app._cc_deferred is not None) and app.chat_w.yview()[1] < 0.99999
+        if away and not app._cc_jump.winfo_manager():
+            app._cc_jump.place(relx=1, rely=1, x=-12, y=-8, anchor="se")
+        elif not away and app._cc_jump.winfo_manager():
+            app._cc_jump.place_forget()
         app.after(TICK_MS, lambda: tick(app))
 
-    def drop_mark(app):
-        app._cc_state = None
-        try:
-            app.chat_w.mark_unset(MARK)
-        except tk.TclError:
-            pass
-
-    def set_mark(app, live):
-        """After a full redraw: remember where the live answer starts, so the next updates replace only that part."""
-        w = app.chat_w
-        try:
-            idx = w.search(f"{name} [{live['label']}]: ", "end-1c", stopindex="1.0", backwards=True)
-            if not idx:
-                return drop_mark(app)
-            w.mark_set(MARK, idx)
-            w.mark_gravity(MARK, "left")
-            app._cc_state = {"chat": app.chat, "n": len(app.chat["messages"]), "label": live["label"]}
-        except tk.TclError:
-            drop_mark(app)
-
-    def fast_ok(app, live):
-        st = app._cc_state
-        if not st or st["chat"] is not app.chat or st["n"] != len(app.chat["messages"]) or st["label"] != live["label"]:
-            return False
-        try:
-            return MARK in app.chat_w.mark_names()
-        except tk.TclError:
-            return False
-
-    def dragging(app):
-        t = getattr(app, "_ex_drag_at", None)
-        return t is not None and time.time() - t < DRAG_TIMEOUT
+    def append_at(w, mark, text, tag):
+        if text:
+            w.mark_gravity(mark, "right")
+            try:
+                w.insert(mark, text, tag)
+            finally:
+                w.mark_gravity(mark, "left")
 
     def fast_update(app, live, shown):
-        w = app.chat_w
-        try:
-            pos = w.yview()
-            stick = pos[1] >= 0.98
-            w.config(state="normal")
-            w.delete(MARK, "end")
-            w.insert("end", f"{name} [{live['label']}]: \n", "message_meta")
-            app.insert_markdown(shown + " \u258c\n", "bot", streaming=True)
-            if live["reasoning"] and app.show_reason.get():
-                w.insert("end", "\nReasoning:\n" + live["reasoning"] + "\n", "think")
-            w.insert("end", "\n")
-            w.config(state="disabled")
-            if stick:
-                w.see("end")
-            else:
-                w.yview_moveto(pos[0])
-            return True
-        except tk.TclError:
-            try:
-                w.config(state="disabled")
-            except tk.TclError:
-                pass
+        state = app._cc_state
+        if not state or state["live"] is not live or state["chat"] is not app.chat:
             return False
+        reasoning = live["reasoning"] if app.show_reason.get() else ""
+        if len(shown) < state["answer"] or len(reasoning) < state["reason"]:
+            return False
+        if len(shown) == state["answer"] and len(reasoning) == state["reason"]:
+            return True
+        w = app.chat_w
+        following = (w.yview()[1] >= 0.99999 and not app._cc_mouse_down
+                     and not w.tag_ranges("sel"))
+        w.config(state="normal")
+        try:
+            app.append_live_answer(shown[state["answer"]:])
+            suffix = reasoning[state["reason"]:]
+            if suffix and not state["reason"]:
+                suffix = "\nReasoning:\n" + suffix
+            append_at(w, "live_reason_end", suffix, "think")
+        finally:
+            w.config(state="disabled")
+        state.update(answer=len(shown), reason=len(reasoning))
+        if following:
+            w.see("end")
+        return True
 
     inner = App.render_chat
 
     def render_chat(app, keep_view=False, *a, **k):
         live = app.live
         if live is None:
-            if app._cc_state is not None:
-                drop_mark(app)
+            state = app._cc_state
+            if (keep_view == "auto" and state and state["chat"] is app.chat
+                    and (app._cc_mouse_down or app.chat_w.tag_ranges("sel") or app.chat_w.yview()[1] < 0.99999)):
+                # Leave selected text intact through the final Markdown layout.
+                if app._cc_deferred is None:
+                    fast_update(app, state["live"], state["live"]["answer"])
+                    w = app.chat_w
+                    w.config(state="normal")
+                    app.append_live_answer("", final=True)
+                    w.delete("live_answer_end", "live_answer_end +2c")
+                    w.config(state="disabled")
+                app._cc_deferred = app.chat
+                return
+            app._cc_deferred = app._cc_state = None
             return inner(app, keep_view, *a, **k)
+        app._cc_deferred = None
         rate = cps(app)
         if rate:
             sync(app)
         shown = live["answer"][:int(app._cc_shown)] if rate else live["answer"]
-        if keep_view == "auto" and fast_ok(app, live):
-            if dragging(app):
-                app._ex_skipped = True
-                return None
-            if fast_update(app, live, shown):
-                app._cc_fast += 1
-                return None
+        if keep_view == "auto" and fast_update(app, live, shown):
+            app._cc_fast += 1
+            return
         full = live["answer"]
         live["answer"] = shown
         try:
@@ -184,7 +176,8 @@ def install(ns):
         finally:
             live["answer"] = full
         app._cc_full += 1
-        set_mark(app, live)
+        app._cc_state = dict(live=live, chat=app.chat, answer=len(shown),
+                             reason=len(live["reasoning"]) if app.show_reason.get() else 0)
         return result
 
     original_init = App.__init__
@@ -192,7 +185,17 @@ def install(ns):
     def init(app, *a, **k):
         app._cc_ref, app._cc_shown, app._cc_hold_since = None, 0.0, None
         app._cc_state, app._cc_fast, app._cc_full = None, 0, 0
+        app._cc_mouse_down = False
+        app._cc_deferred = None
         original_init(app, *a, **k)
+        def jump():
+            app.chat_w.tag_remove("sel", "1.0", "end")
+            app.chat_w.see("end")
+            if app._cc_deferred is not None:
+                app.render_chat()
+        app._cc_jump = ttk.Button(app.chat_w, text="↓ Latest", command=jump)
+        app.chat_w.bind("<ButtonPress-1>", lambda e: setattr(app, "_cc_mouse_down", True), add="+")
+        app.chat_w.bind("<ButtonRelease-1>", lambda e: setattr(app, "_cc_mouse_down", False), add="+")
         app._cc_choice = tk.StringVar(value=saved)
         strip = app.sidebar.tool_row("Response settings")
         ttk.Label(strip, text="Text speed:").pack(side="left", padx=(2, 4))

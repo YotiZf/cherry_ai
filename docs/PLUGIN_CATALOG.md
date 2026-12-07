@@ -14,15 +14,12 @@ The authoritative enable/disable list is the ignored local file `ai_workspace_da
 | `cerry_export` | Export chat content | Core |
 | `cerry_files` | File attachment and handling | Core |
 | `cerry_github` | GitHub issue/repository integration | `GITHUB_TOKEN` optional |
-| `cerry_hermes` | Hermes agent integration | Hermes gateway |
-| `cerry_hermes_models` | Hermes model discovery | Hermes gateway |
-| `cerry_hermes_voice` | Hermes voice task interface | Hermes gateway; voice dependencies |
 | `cerry_images` | Image generation | Gemini or Cloudflare credentials |
 | `cerry_ingest` | Document, image and audio ingestion | OCR/PDF packages; optional model access |
 | `cerry_jobs_1` | Job search, matching and application drafting | `python-jobspy`; optional search providers |
 | `cerry_jobs_latex` | CV/letter formatting and LaTeX output | LaTeX installation for PDF generation |
 | `cerry_layout` | Main window layout | Core |
-| `cerry_links` | Link and repository actions | GitHub token for private repositories |
+| `cerry_local_agent` | [Cherry Work](CHERRY_WORK.md) tasks, code editing, test runs, recovery and undo | Selected models, optional vision plugin and Windows integrations |
 | `cerry_memory` | Long-term memory tools | Core |
 | `cerry_models` | Manage/test configured models and providers | Configured provider keys |
 | `cerry_outreach` | Application outreach workflow | Selected model provider; review before enabling |

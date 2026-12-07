@@ -10,6 +10,38 @@ from pathlib import Path
 
 
 class DocumentMemory:
+    STUDY_PROMPT = ("Prepare reusable study notes for future questions about this document. Preserve key facts, "
+                    "definitions, figures, requirements, conclusions, exceptions and source locations.")
+
+    def study_notes(self, keys, limit=3):
+        """Return short notes only for eligible sources whose indexed version still matches disk."""
+        unique_keys = list(dict.fromkeys(keys))
+        if not unique_keys:
+            return []
+        placeholders = ",".join("?" for _ in unique_keys)
+        with self.connect() as db:
+            rows = db.execute(
+                f"""SELECT f.key,f.path,f.stamp,substr(r.answer,1,3500) FROM files f
+                    JOIN reviews r ON r.key=f.key AND r.version=f.version
+                    WHERE f.key IN ({placeholders}) AND f.status='ok' AND r.instructions=?""",
+                (*unique_keys, self.STUDY_PROMPT),
+            ).fetchall()
+        by_key = {row[0]: row[1:] for row in rows}
+        hits = []
+        for key in unique_keys:
+            row = by_key.get(key)
+            if not row:
+                continue
+            try:
+                st = Path(row[0]).stat()
+            except OSError:
+                continue
+            if json.loads(row[1])[1:3] == [st.st_mtime_ns, st.st_size]:
+                hits.append(dict(key=key, file=key+" (saved AI study notes)", page=None, score=0, text=row[2]))
+                if len(hits) >= limit:
+                    break
+        return hits
+
     def __init__(self, path):
         self.path = path
         with self.connect() as db:
@@ -44,12 +76,12 @@ class DocumentMemory:
                     result.append(ScanRecord(key, label, rel, Path(path), *fields))
             return result
 
-    def refresh(self, sources, extract, chunk_words, overlap, skip, size_limit):
+    def refresh(self, sources, extract, chunk_words, overlap, skip, size_limit, selected_keys=None):
         cache_revision = getattr(extract, "cache_revision", None)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             old = dict(db.execute("SELECT key, CASE WHEN status != 'error' THEN stamp END FROM files"))
-            removed = set(old)
+            removed = set(old) if selected_keys is None else set(old) & set(selected_keys)
             for label, folder in sources:
                 root = Path(folder)
                 for base, dirs, names in os.walk(root):
@@ -65,6 +97,8 @@ class DocumentMemory:
                         if not stat.S_ISREG(file_stat.st_mode):
                             continue
                         key = label + "/" + path.relative_to(root).as_posix()
+                        if selected_keys is not None and key not in selected_keys:
+                            continue
                         revision = cache_revision(path) if cache_revision else None
                         stamp = json.dumps([str(path), file_stat.st_mtime_ns, file_stat.st_size, chunk_words,
                                             overlap, size_limit, extract.__module__, revision])
@@ -104,16 +138,29 @@ class DocumentMemory:
         if not terms or not allowed:
             return []
         match = " OR ".join('"' + term + '"' for term in terms)
+        targets = list(named or allowed)
         with self.connect() as db:
             # Filter before LIMIT, including excluded documents and detached folders.
-            db.execute("CREATE TEMP TABLE eligible(key TEXT PRIMARY KEY)")
-            db.executemany("INSERT INTO eligible VALUES (?)", ((key,) for key in named or allowed))
-            sql = " FROM passages JOIN eligible USING(key) "
-            rows = db.execute("SELECT key,name,page,text,-rank,passages.rowid" + sql +
-                              "WHERE passages MATCH ? ORDER BY rank LIMIT ?", (match, k)).fetchall()
-            if named and not rows:
-                rows = db.execute("SELECT key,name,page,text,1,passages.rowid" + sql +
-                                  "ORDER BY passages.rowid LIMIT ?", (k,)).fetchall()
+            if len(targets) <= 50:
+                placeholders = ",".join("?" for _ in targets)
+                rows = db.execute(
+                    f"SELECT key,name,page,text,-rank,passages.rowid FROM passages "
+                    f"WHERE passages MATCH ? AND key IN ({placeholders}) ORDER BY rank LIMIT ?",
+                    (match, *targets, k)).fetchall()
+                if named and not rows:
+                    rows = db.execute(
+                        f"SELECT key,name,page,text,1,passages.rowid FROM passages "
+                        f"WHERE key IN ({placeholders}) ORDER BY passages.rowid LIMIT ?",
+                        (*targets, k)).fetchall()
+            else:
+                db.execute("CREATE TEMP TABLE eligible(key TEXT PRIMARY KEY)")
+                db.executemany("INSERT INTO eligible VALUES (?)", ((key,) for key in targets))
+                sql = " FROM passages JOIN eligible USING(key) "
+                rows = db.execute("SELECT key,name,page,text,-rank,passages.rowid" + sql +
+                                  "WHERE passages MATCH ? ORDER BY rank LIMIT ?", (match, k)).fetchall()
+                if named and not rows:
+                    rows = db.execute("SELECT key,name,page,text,1,passages.rowid" + sql +
+                                      "ORDER BY passages.rowid LIMIT ?", (k,)).fetchall()
         return [dict(key=key, file=name, page=page, text=text, score=score, passage_id=rid)
                 for key,name,page,text,score,rid in rows]
 

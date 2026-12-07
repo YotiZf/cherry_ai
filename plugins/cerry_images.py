@@ -10,18 +10,18 @@ Switch it on by adding  "cerry_images"  to the list in  ai_workspace_data/plugin
 Settings: ai_workspace_data/images.json      Keys go in key.env (see /image help)
 """
 import base64
+import io
 import json
 import os
 import queue
 import re
 import threading
+import tempfile
 import time
 from datetime import date
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, simpledialog, filedialog
-
-import httpx
 
 CF_URL = "https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{model}"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -47,7 +47,7 @@ Then restart Cerry. Descriptions of up to 2048 characters work; English usually 
 Pictures are saved in the workspace's images folder."""
 
 
-class ImageError(Exception):
+class ImageError(RuntimeError):
     pass
 
 
@@ -86,8 +86,11 @@ def cloudflare_message(status, payload):
     return f"Cloudflare returned error {status}. {text}"
 
 
-def cloudflare_image(account, token, model, prompt, steps=4, post=httpx.post, timeout=120):
+def cloudflare_image(account, token, model, prompt, steps=4, post=None, timeout=120):
     """Return (bytes, mime, note, model_used). Only the settings Cloudflare accepts are sent."""
+    import httpx
+    if post is None:
+        post = httpx.post
     if len(prompt) > 2048:
         raise ImageError(f"The description is {len(prompt)} characters long; Cloudflare accepts at most 2048.")
     body = {"prompt": prompt, "steps": max(1, min(8, int(steps)))}
@@ -141,7 +144,10 @@ def gemini_message(status, payload):
     return f"Google returned error {status}. {message[:240]}"
 
 
-def gemini_image(api_key, models, prompt, post=httpx.post, timeout=120):
+def gemini_image(api_key, models, prompt, post=None, timeout=120):
+    import httpx
+    if post is None:
+        post = httpx.post
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
     body = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}}
     last = "No image model is configured."
@@ -172,7 +178,10 @@ def gemini_image(api_key, models, prompt, post=httpx.post, timeout=120):
     raise ImageError(last + " Use  /image models  to see the image models your key can use.")
 
 
-def gemini_models(api_key, get=httpx.get):
+def gemini_models(api_key, get=None):
+    import httpx
+    if get is None:
+        get = httpx.get
     r = get(GEMINI_LIST, headers={"x-goog-api-key": api_key}, timeout=30)
     if r.status_code != 200:
         raise ImageError(gemini_message(r.status_code, r.json() if r.content else {}))
@@ -235,6 +244,62 @@ def install(ns):
     usage = Usage(data_dir / "images_usage.json")
     events = queue.Queue()
     busy = {"on": False}
+    generation_lock = threading.Lock()
+
+    def request_picture(prompt, provider):
+        if not generation_lock.acquire(blocking=False):
+            raise ImageError("A picture is already being generated.")
+        try:
+            settings = dict(cfg)
+            if provider != settings["provider"]:
+                raise ImageError("The image provider changed. Start the task again to use the new provider.")
+            if usage.count() >= int(settings["daily_limit"]):
+                raise ImageError("Daily picture limit reached.")
+            result = make_picture(settings, os.environ, prompt)
+            usage.add()
+            return result
+        finally:
+            generation_lock.release()
+
+    def generate(path, prompt, *, local_only, provider, token):
+        """Create a new image at a task-validated destination in its requested format."""
+        if local_only:
+            raise ImageError("Image generation requires an online image provider.")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ImageError("Describe the image to generate.")
+        path = Path(path)
+        formats = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}
+        fmt = formats.get(path.suffix.lower())
+        if not fmt:
+            raise ImageError("Choose a PNG, JPEG, or WebP output file.")
+        if os.path.lexists(path):
+            raise FileExistsError(f"Image already exists: {path}")
+        if token.is_set():
+            raise ImageError("Image task stopped.")
+        from PIL import Image
+        data, _, _, model = request_picture(prompt.strip(), provider)
+        if token.is_set():
+            raise ImageError("Image task stopped.")
+        if path.resolve() != path:
+            raise ImageError("Image output path changed during generation.")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent, prefix=".cherry-image-") as directory:
+            rendered = Path(directory) / path.name
+            with Image.open(io.BytesIO(data)) as image:
+                if image.format == fmt:
+                    image.verify()
+                    rendered.write_bytes(data)
+                else:
+                    if fmt == "JPEG":
+                        image = image.convert("RGB")
+                    image.save(rendered, format=fmt)
+            if token.is_set() or path.parent.resolve() != path.parent:
+                raise ImageError("Image task stopped or its output directory changed.")
+            if os.name == "nt":
+                rendered.rename(path)
+            else:
+                os.link(rendered, path)
+        return {"saved": str(path), "model": model, "provider": provider}
 
     def viewer(app, path, prompt, model):
         win = tk.Toplevel(app)
@@ -276,16 +341,15 @@ def install(ns):
         folder = app.ws.dir / "images"
         busy["on"] = True
         app.status.set("Making the picture... (about 5-30 seconds)")
-        env = dict(os.environ)
+        provider = cfg["provider"]
 
         def job():
             try:
-                data, mime, note, model = make_picture(cfg, env, prompt)
+                data, mime, note, model = request_picture(prompt, provider)
                 folder.mkdir(parents=True, exist_ok=True)
                 slug = re.sub(r"[^\w\-]+", "_", prompt)[:30].strip("_") or "image"
                 path = folder / f"gen_{time.strftime('%Y%m%d_%H%M%S')}_{slug}{sniff(data)[1]}"
                 path.write_bytes(data)
-                usage.add()
                 events.put(("done", str(path), prompt, model, note))
             except ImageError as e:
                 events.put(("error", str(e)))
@@ -372,4 +436,4 @@ def install(ns):
         orig_send(app)
 
     App.__init__, App.send = init, send
-    App._im_api = {"command": command, "events": events, "cfg": cfg, "usage": usage}
+    App._im_api = {"command": command, "events": events, "cfg": cfg, "usage": usage, "generate": generate}

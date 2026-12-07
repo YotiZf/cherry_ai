@@ -2,14 +2,13 @@
 
   Thinking     [Default | Fast | Think | Deep]     how carefully the model works (see tuning_engine.py)
   Temperature  [Auto | 0.0 ... 2.0]                precise and repeatable (low) or more varied (high)
-  Study depth  [Quick | Standard | Deep | Thorough]  how much of your documents is read to answer a question
+  Passages per reply [Quick | Standard | Deep]      how much indexed text to include in a reply
   Writing style...                                 opens the window of the writing-training folder (cerry_style)
 Thinking and temperature are used for normal chat answers (and for CV / cover-letter writing with its own temperature,
 see "temp_writing" in tuning.json).  Settings are saved in ai_workspace_data/tuning.json.
 Switch on: "cerry_tuning" in ai_workspace_data/plugins.json (needs tuning_engine.py next to it).
 """
 import json
-import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
@@ -65,6 +64,8 @@ def install(ns):
     cfg.update(te.load_json(data / "tuning.json", {}))
     if cfg["thinking"] not in te.THINK_LEVELS:
         cfg["thinking"] = "Default"
+    if cfg["depth"] == "Thorough":
+        cfg["depth"] = "Deep"  # Whole-document study now runs only on explicit scans.
     if cfg["depth"] not in te.DEPTH_LEVELS:
         cfg["depth"] = "Standard"
     base_prefix = str(ns.get("BASE_SYSTEM", "Your name is"))[:25]
@@ -78,7 +79,17 @@ def install(ns):
 
     # ------------------------------------------------------------ thinking + temperature: wrap the client
     original_get_client = ns["get_client"]
-    ns["get_client"] = lambda provider: TuningClient(original_get_client(provider), provider, tuner)
+    wrapped_clients = {}
+
+    def get_client(provider):
+        real = original_get_client(provider)
+        cached = wrapped_clients.get(provider)
+        if cached is not None and cached[0] is real:
+            return cached[1]
+        wrapped = TuningClient(real, provider, tuner)
+        wrapped_clients[provider] = (real, wrapped)
+        return wrapped
+    ns["get_client"] = get_client
 
     # ------------------------------------------------------------ study depth: how many passages are used
     Index = doc_manager.DocumentIndex
@@ -92,66 +103,6 @@ def install(ns):
             hits = te.expand_hits(self, hits)
         return hits
     Index.search = search
-
-    # ------------------------------------------------------------ "Thorough": read whole files first, take notes
-    original_start = App.start_generation
-
-    def start_generation(app, text, base, target):
-        try:
-            wants = (cfg["depth"] == "Thorough" and app.turn.workspace_context and any(r.chunks for r in app.turn.workspace.index.records) and len(text) >= 15
-                     and not getattr(app, "convo_active", False))
-        except Exception:
-            wants = False
-        if not wants:
-            return original_start(app, text, base, target)
-        files = te.rank_files(app.turn.workspace.index, text[:1500], int(cfg["thorough_files"]),
-                              app.turn.workspace.excluded)
-        if not files:
-            return original_start(app, text, base, target)
-        streaming, routing = ns["streaming"], ns["routing"]
-        token = streaming.CancelToken()
-        app.token, app.busy = token, True
-        app.send_btn.config(state="disabled")
-        app.stop_btn.config(state="normal")
-        model, policy = app.turn.model, app.turn.policy
-        box = {"done": False, "notes": "", "error": "", "stopped": False}
-
-        def ask(system, user):
-            order, _ = routing.build_order(ns["MODELS"], model, policy)
-            msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
-            return streaming.run_chat(order, msgs, ns["get_client"], token, policy, None, None)["answer"]
-
-        def job():
-            try:
-                box["notes"] = te.study(text[:1500], files, app.turn.workspace.index.full_text, ask, int(cfg["section_chars"]),
-                                        int(cfg["thorough_sections"]), lambda t: app.q.put(("status", t)), token.is_set)
-            except (InterruptedError, streaming.Cancelled):
-                box["stopped"] = True
-            except Exception as e:
-                box["error"] = f"{type(e).__name__}: {str(e)[:160]}"
-            box["done"] = True
-        threading.Thread(target=job, daemon=True).start()
-
-        def poll():
-            if not box["done"]:
-                app.after(300, poll)
-                return
-            app.busy = False
-            if box["stopped"]:
-                app.send_btn.config(state="normal")
-                app.stop_btn.config(state="disabled")
-                app.status.set("Stopped while studying the documents.")
-                app.render_chat()
-                return
-            if box["error"]:
-                app.show("Deep study failed (" + box["error"] + "). Answering with the normal search instead.")
-            if box["notes"]:
-                app.pending_files.append((f"Study notes ({len(files)} files read completely)", box["notes"][:30000]))
-            original_start(app, text, base, target)
-        app.status.set(f"Studying {len(files)} document(s) completely ...")
-        app.after(300, poll)
-
-    App.start_generation = start_generation
 
     # ------------------------------------------------------------ the row of controls
     original_init = App.__init__
@@ -178,20 +129,17 @@ def install(ns):
         box.bind("<<ComboboxSelected>>", changed("thinking", lambda v: f"Thinking: {v}" + (
             " - the instruction is added to every chat request" + (", and sent as reasoning_effort to " + ", ".join(cfg["effort_providers"])
                                                                    if cfg["send_effort"] and v != "Default" else "") if v != "Default" else "")))
-        strip = app.sidebar.tool_row("Response settings")
         ttk.Label(strip, text="Temperature:").pack(side="left")
         temp = ttk.Combobox(strip, textvariable=vars_["temperature"], values=TEMPS, width=6)
         temp.pack(side="left", padx=(3, 12))
         for seq in ("<<ComboboxSelected>>", "<Return>", "<FocusOut>"):
             temp.bind(seq, changed("temperature", lambda v: "Temperature: " + ("the model's default" if v == "Auto" else v)))
-        strip = app.sidebar.tool_row("Response settings")
-        ttk.Label(strip, text="Study depth:").pack(side="left")
-        depth = ttk.Combobox(strip, textvariable=vars_["depth"], values=te.DEPTH_LEVELS, state="readonly", width=10)
+        ttk.Label(strip, text="Passages per reply:").pack(side="left")
+        depth = ttk.Combobox(strip, textvariable=vars_["depth"], values=("Quick", "Standard", "Deep"), state="readonly", width=10)
         depth.pack(side="left", padx=(3, 12))
         depth.bind("<<ComboboxSelected>>", changed("depth", lambda v: {
             "Quick": "Study depth Quick: the 3 best passages.", "Standard": "Study depth Standard: the 6 best passages.",
-            "Deep": "Study depth Deep: 12 passages, each with the text around it.",
-            "Thorough": "Study depth Thorough: the most relevant files are read completely first (slower, many model calls)."}[v]))
+            "Deep": "Study depth Deep: 12 passages, each with the text around it."}[v]))
 
         app._tuning_vars = vars_
 

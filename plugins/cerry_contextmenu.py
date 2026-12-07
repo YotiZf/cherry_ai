@@ -23,7 +23,7 @@ EDGE_PX = 8                 # the top edge of the input box works as a handle
 MIN_CHAT_PX = 70            # the chat is never squeezed smaller than this
 MAX_LINES = 40
 STEP_LINES = 2             # the [taller] / [shorter] buttons
-INSTALL_FLAG = "_ctxmenu_installed"     # NOT "_cm_installed": cerry_models used that name too and blocked this plugin
+INSTALL_FLAG = "_ctxmenu_installed"     # distinct from cerry_models's install flag
 
 
 # ----------------------------------------------------------------------

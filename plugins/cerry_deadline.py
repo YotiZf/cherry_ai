@@ -166,18 +166,25 @@ class GuardedClient:
     def __init__(self, real, settings, notify):
         self._real, self._settings, self.notify = real, settings, notify
         self.chat = _Chat(real.chat, self)
+        try:
+            host = urlparse(str(getattr(real, "base_url", ""))).hostname or ""
+        except Exception:
+            host = ""
+        self._is_local = host in ("localhost", "127.0.0.1", "::1")
 
     def deadline(self):
         s = self._settings
         if not s.get("enabled"):
             return None
-        try:
-            host = urlparse(str(getattr(self._real, "base_url", ""))).hostname or ""
-        except Exception:
-            host = ""
-        if host in ("localhost", "127.0.0.1", "::1") and not s.get("apply_local"):
+        if self._is_local and not s.get("apply_local"):
             return None
         return float(s.get("seconds", 30.0))
+
+    def for_work(self):
+        # Slow planning should not change the deadline for concurrent chats.
+        settings = dict(self._settings)
+        settings["seconds"] = max(90, float(settings.get("seconds", 30)))
+        return GuardedClient(self._real, settings, self.notify)
 
     def with_options(self, *a, **k):
         return GuardedClient(self._real.with_options(*a, **k), self._settings, self.notify)
@@ -229,8 +236,16 @@ def install(ns):
 
     original_get_client = ns["get_client"]
 
+    wrapped_clients = {}
+
     def get_client(provider):
-        return GuardedClient(original_get_client(provider), settings, notify)
+        real = original_get_client(provider)
+        cached = wrapped_clients.get(provider)
+        if cached is not None and cached[0] is real:
+            return cached[1]
+        wrapped = GuardedClient(real, settings, notify)
+        wrapped_clients[provider] = (real, wrapped)
+        return wrapped
     ns["get_client"] = get_client
 
     routing = ns.get("routing")

@@ -74,6 +74,7 @@ def analyse(samples, ask, folder, depth, original, keys):
     batches = [chosen] if depth in ('Quick', 'Standard') else [chosen[i:i+5] for i in range(0, len(chosen), 5)]
     guides = [original(batch, ask, folder) for batch in batches]
     profile = dict(guides[0])
+    profile['observations'] = [item for guide in guides for item in guide.get('observations', [])]
     if len(guides) > 1:
         profile.update(combine(guides, keys, ask))
     profile['files'] = list(dict.fromkeys(name for guide in guides for name in guide.get('files', [])))
@@ -153,7 +154,7 @@ def install(ns):
             owner.cfg['study_depth'] = value.get()
             owner.save_cfg()
             hint.set(DESCRIPTIONS[value.get()])
-            owner.set_status('Study depth saved. Press Study folder now to rebuild; this replaces any manual guide edits.')
+            owner.set_status('Study depth saved. Study the folder again to refresh the observations and supporting passages.')
         box.bind('<<ComboboxSelected>>', changed)
         # Keep Tk variables alive for the lifetime of the window.
         owner._writing_depth_vars = (value, hint)

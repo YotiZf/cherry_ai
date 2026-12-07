@@ -22,7 +22,7 @@ TEXT_EXT = {".txt", ".md", ".py", ".r", ".csv", ".tsv", ".json", ".yaml", ".yml"
             ".log", ".tex", ".html", ".ini", ".cfg", ".sh", ".ipynb"}
 SUPPORTED = TEXT_EXT | {".pdf", ".docx"}
 SKIP_DIRS = {"__pycache__", "node_modules", "venv", ".venv"}
-MAX_FILE_MB = 8
+MAX_FILE_MB = 30
 
 
 def tokenize(text):
@@ -43,12 +43,19 @@ def extract_pages(path: Path):
     try:
         if ext == ".pdf":
             try:
+                import pymupdf
+                with pymupdf.open(path) as pdf:
+                    if pdf.needs_pass:
+                        return [], "error", "Password-protected PDF. Attach an unlocked copy."
+                    total = len(pdf)
+                    pages = [(p.number + 1, p.get_text()) for p in pdf]
+            except Exception:
                 from pypdf import PdfReader
-            except ImportError:
-                return [], "error", "pypdf is not installed"
-            reader = PdfReader(str(path))
-            total = len(reader.pages)
-            pages = [(i + 1, pg.extract_text() or "") for i, pg in enumerate(reader.pages)]
+                reader = PdfReader(str(path))
+                if reader.is_encrypted and not reader.decrypt(""):
+                    return [], "error", "Password-protected PDF. Attach an unlocked copy."
+                total = len(reader.pages)
+                pages = [(i + 1, pg.extract_text() or "") for i, pg in enumerate(reader.pages)]
             pages = [(n, t) for n, t in pages if t.strip()]
             if not pages:
                 return [], "empty", f"{total} pages, no extractable text (scanned PDF?)"
@@ -135,10 +142,10 @@ class DocumentIndex:
             return "\n\n".join((f"Page {page}\n" if page else "") + text for page,text in pages)
         return read_full_text(path)
 
-    def build(self, sources, chunk_words=220, overlap=40):
+    def build(self, sources, chunk_words=220, overlap=40, selected_keys=None):
         """sources: list of (label, folder). Hidden files/folders (e.g. .env) are never read."""
         if self.memory:
-            self.memory.refresh(sources, extract_pages, chunk_words, overlap, SKIP_DIRS, MAX_FILE_MB)
+            self.memory.refresh(sources, extract_pages, chunk_words, overlap, SKIP_DIRS, MAX_FILE_MB, selected_keys=selected_keys)
             self.records = self.memory.records(sources)
             self._chunks = None
             return
@@ -213,7 +220,8 @@ class DocumentIndex:
 class DocumentPanel(tk.Toplevel):
     """Table of all files: tick/untick to include them, see scan problems, preview text."""
 
-    def __init__(self, parent, get_state, set_excluded, rescan, open_docs, review=None, ask=None):
+    def __init__(self, parent, get_state, set_excluded, rescan, open_docs, review=None, ask=None,
+                 add_documents=None, from_chat=None):
         super().__init__(parent)
         self.title("Documents")
         self.geometry("900x460")
@@ -222,10 +230,16 @@ class DocumentPanel(tk.Toplevel):
         self._recs = {}
 
         self.summary = tk.StringVar()
-        ttk.Label(self, textvariable=self.summary, padding=6).pack(fill="x")
+        header = ttk.Frame(self, padding=6)
+        header.pack(fill="x")
+        if add_documents:
+            ttk.Button(header, text="Add documents…", command=add_documents).pack(side="left", padx=2)
+        if from_chat:
+            ttk.Button(header, text="Add from this chat…", command=from_chat).pack(side="left", padx=2)
+        ttk.Label(header, textvariable=self.summary, padding=6).pack(side="left")
 
         cols = ("use", "file", "status", "detail", "chunks")
-        self.tree = ttk.Treeview(self, columns=cols, show="headings", selectmode="browse")
+        self.tree = ttk.Treeview(self, columns=cols, show="headings", selectmode="extended")
         for c, text, width in (("use", "Use", 50), ("file", "File", 330), ("status", "Status", 90),
                                ("detail", "Detail", 320), ("chunks", "Chunks", 60)):
             self.tree.heading(c, text=text)
@@ -240,7 +254,7 @@ class DocumentPanel(tk.Toplevel):
         bar.pack(fill="x")
         ttk.Button(bar, text="Select all", command=self.select_all).pack(side="left", padx=2)
         ttk.Button(bar, text="Select none", command=self.select_none).pack(side="left", padx=2)
-        ttk.Button(bar, text="Preview text", command=self.preview).pack(side="left", padx=2)
+        ttk.Button(bar, text="Preview", command=self.preview).pack(side="left", padx=2)
         def selected_action(action):
             def invoke():
                 sel = self.tree.selection()
@@ -253,7 +267,7 @@ class DocumentPanel(tk.Toplevel):
             ttk.Button(bar, text="Ask a question", command=selected_action(ask)).pack(side="left", padx=2)
         if review:
             ttk.Button(bar, text="Review whole document", command=selected_action(review)).pack(side="left", padx=2)
-        ttk.Button(bar, text="Re-scan", command=self.rescan).pack(side="left", padx=2)
+        ttk.Button(bar, text="Re-scan", command=lambda: self.rescan(selected_keys=list(self.tree.selection()))).pack(side="left", padx=2)
         ttk.Button(bar, text="Open folder", command=self.open_docs).pack(side="left", padx=2)
         ttk.Label(bar, text="Click the box to include/exclude a file. Double-click previews it.",
                   foreground="#666").pack(side="right")
@@ -303,6 +317,11 @@ class DocumentPanel(tk.Toplevel):
         sel = self.tree.selection()
         rec = self._recs.get(sel[0]) if sel else None
         if not rec:
+            return
+        from source_viewer import EXTENSIONS
+        if Path(rec.path).suffix.lower() in EXTENSIONS and hasattr(self.master, "open_source"):
+            self.master.open_source(rec.path)
+            self.master.lift()
             return
         win = tk.Toplevel(self)
         win.title(f"Preview - {rec.rel}")

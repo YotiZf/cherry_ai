@@ -35,6 +35,18 @@ class DocumentMemoryTests(unittest.TestCase):
         self.b.write_text("Bicycle repair. Bicycle parts.")
         self.ws.reindex()
 
+    def test_selected_scan_preserves_other_documents(self):
+        self.a.write_text("Selected document updated with telescope.")
+        self.b.write_text("Unselected document changed with microscope.")
+        self.ws.reindex(selected_keys={"documents/alpha.txt"})
+        self.assertTrue(self.ws.index.search("telescope"))
+        self.assertFalse(self.ws.index.search("microscope"))
+        self.assertTrue(self.ws.index.search("repair"))
+        self.a.unlink()
+        self.ws.reindex(selected_keys={"documents/alpha.txt"})
+        self.assertFalse(self.ws.index.search("telescope"))
+        self.assertTrue(self.ws.index.search("repair"))
+
     def test_reopen_and_incremental_updates(self):
         ws = workspace.Workspace("test")
         search = ws.index.search
@@ -52,6 +64,22 @@ class DocumentMemoryTests(unittest.TestCase):
             read.assert_called_once_with(self.a)
         self.assertTrue(search("battery"))
         self.assertFalse(search("bicycle"))
+
+    def test_study_notes_survive_reopening_and_expire_on_edit(self):
+        memory = self.ws.index.memory
+        key = "documents/alpha.txt"
+        ask = Mock(return_value="Bicycles have wheels.")
+        memory.review(key, memory.STUDY_PROMPT, ask, lambda _: None)
+        reopened = workspace.Workspace("test").index.memory
+        notes = reopened.study_notes([key, key])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("Bicycles have wheels.", notes[0]["text"])
+        reopened.review(key, memory.STUDY_PROMPT, ask, lambda _: None)
+        ask.assert_called_once()
+        self.a.write_text("Updated document.")
+        self.assertEqual(reopened.study_notes([key]), [])
+        self.ws.reindex()
+        self.assertEqual(reopened.study_notes([key]), [])
 
     def test_reviews_cover_every_section_and_reuse_by_instructions_and_version(self):
         self.a.write_text("a"*12000+"final exception")

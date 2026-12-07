@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Cherry</title>
+<style>
+:root{color-scheme:light dark;font:menu}body{max-width:46rem;margin:2rem auto;padding:0 1rem}
+h1{font-size:1.55rem}label,summary{display:block;margin:.7rem 0 .35rem}summary{cursor:pointer;display:list-item}
+textarea,input,button{font:inherit;padding:.45rem}textarea{width:100%;box-sizing:border-box}
+button{margin:.5rem .3rem .5rem 0}article,fieldset{padding:1rem;margin:1rem 0;border:1px solid GrayText;border-radius:.4rem}
+.output,#status{white-space:pre-wrap;overflow-wrap:anywhere}input:not([type=checkbox]){width:95%}ul{padding-left:1.3rem}
+</style></head>
+<body><button id="translator" style="float:right">Cherry Translate</button><h1>Cherry</h1>
+<label><input id="include" type="checkbox" disabled> <span id="count">Checking selected messages…</span></label>
+<details><summary>Message subjects</summary><ul id="subjects"></ul></details>
+<label><input id="thorough" type="checkbox"> Thorough mailbox search (slower)</label>
+<form id="form"><label for="command">Command</label><textarea id="command" rows="3" placeholder="Summarize these emails and create tasks for my deadlines." required></textarea>
+<button id="run" disabled>Ask Cherry</button></form>
+<p id="status" role="status"></p><section id="results"></section>
+<script src="pair.js"></script><script src="client.js"></script><script src="commands.js"></script></body></html>

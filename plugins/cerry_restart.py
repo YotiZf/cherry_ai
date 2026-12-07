@@ -1,6 +1,6 @@
 """Cerry restart: start Cerry again with one click, so updated files are picked up without closing and re-opening it.
 
-  * Restart is at the top right. Re-scan is in the workspace tools.
+  * Restart is in the File menu. Re-scan is in the workspace tools.
   * Typing /restart or /rescan in the chat box runs the matching action.
 How it works: Cerry closes in the normal way (agents, speech and the audio queue are stopped, your chat is saved) and,
 as the very last step, starts a new copy of itself with the same Python and the same script.  If something is still
@@ -11,7 +11,7 @@ import atexit
 import os
 import subprocess
 import sys
-from tkinter import ttk, messagebox
+from tkinter import messagebox
 
 DETACHED = 0x00000008 | 0x00000200        # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP (Windows)
 
@@ -38,8 +38,8 @@ def things_running(app):
         busy.append("an answer is being written")
     if getattr(app, "convo_active", False):
         busy.append("a voice conversation")
-    hub = getattr(app, "hermes", None)
-    if hub is not None and getattr(hub, "running", False):
+    hub = getattr(app, "local_agent", None)
+    if hub is not None and getattr(hub, "busy", False):
         busy.append("an agent task")
     jobs = getattr(app, "jobhunter", None)
     if jobs is not None and getattr(jobs, "running", False):
@@ -73,7 +73,7 @@ def install(ns):
 
     def init(app, *a, **k):
         original_init(app, *a, **k)
-        ttk.Button(app.header_actions, text="Restart", command=lambda: restart(app)).pack(side="right")
+        app.sidebar.menus["File"].add_command(label="Restart Cherry…", command=lambda: restart(app))
 
     def send(app):
         command = app.inp.get("1.0", "end").strip().lower()

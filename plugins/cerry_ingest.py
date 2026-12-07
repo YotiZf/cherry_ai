@@ -516,19 +516,17 @@ def install(ns):
         app._ing_auto = False
         app._ing = Ingest(app, ns)
         app._ing.reindex_plain = lambda: original_reindex(app)
-        parent = app.ws_box.master
-        cols = [int(w.grid_info().get("column", 0)) for w in parent.grid_slaves(row=1)]
-        ttk.Button(parent, text="Processing...", command=app._ing.open).grid(row=1, column=max(cols, default=0) + 1, padx=2)
+        app.sidebar.documents.add_command(label="Document processing and OCR…", command=app._ing.open)
 
-    def load_ws(app, name):
+    def load_ws(app, name, chat_id=None, **kwargs):
         app._ing_auto = True                       # opening a workspace: count only, never start work
         try:
-            return original_load(app, name)
+            return original_load(app, name, chat_id, **kwargs)
         finally:
             app._ing_auto = False
 
-    def reindex_async(app):
-        original_reindex(app)
+    def reindex_async(app, *args, **kwargs):
+        original_reindex(app, *args, **kwargs)
         ing = getattr(app, "_ing", None)
         if ing is not None:
             auto = getattr(app, "_ing_auto", False)

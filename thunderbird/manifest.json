@@ -1,0 +1,12 @@
+{
+  "manifest_version": 2,
+  "name": "Cherry for Thunderbird",
+  "version": "4.7",
+  "description": "Translate and explain messages, prepare replies and calendar events with Cherry.",
+  "browser_specific_settings": {"gecko": {"id": "cherry-drafts@local.invalid", "strict_min_version": "153.0"}},
+  "permissions": ["accountsRead", "messagesRead", "compose", "messages.save", "menus", "http://127.0.0.1/*"],
+  "message_display_action": {"default_title": "Cherry", "default_label": "Cherry"},
+  "browser_action": {"default_title": "Open Cherry command tab", "default_label": "Cherry commands"},
+  "compose_action": {"default_title": "Cherry", "default_label": "Cherry"},
+  "background": {"scripts": ["pair.js", "drafts.js", "actions.js"]}
+}

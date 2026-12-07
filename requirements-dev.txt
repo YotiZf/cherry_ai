@@ -1,2 +1,3 @@
 # Install after requirements.txt in the project development environment.
 ruff
+pytest

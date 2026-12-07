@@ -21,6 +21,7 @@ from pathlib import Path
 from tkinter import ttk, filedialog
 
 import file_engine as fe
+from source_viewer import EXTENSIONS
 
 ORDER = 60
 MAX_ACTIONS = 3
@@ -42,27 +43,28 @@ class Files:
         self.window = None
         self.recent = []                 # [{'path', 'what', 'note'}]
 
-    def out_dir(self):
-        d = Path(self.app.ws.dir) / "outputs"
+    def out_dir(self, ws=None):
+        d = Path((ws or self.app.ws).dir) / "outputs"
         d.mkdir(parents=True, exist_ok=True)
         return d
 
-    def folders(self):
-        return [self.app.ws.docs, self.out_dir()] + ([self.app.ws.cfg["folder"]] if self.app.ws.cfg.get("folder") else [])
+    def folders(self, ws=None):
+        ws = ws or self.app.ws
+        return [ws.docs, self.out_dir(ws)] + ([ws.cfg["folder"]] if ws.cfg.get("folder") else [])
 
     # ------------------------------------------------------------ doing what the answer asked for
-    def run_actions(self, acts):
+    def run_actions(self, acts, ws=None):
         """-> (notes_for_the_message, created_paths).  Never raises: every problem becomes a note."""
         notes, created = [], []
         for act in acts[:MAX_ACTIONS]:
             try:
                 if act["kind"] == "make":
-                    path = fe.make_file(self.out_dir(), act["name"], act["content"])
+                    path = fe.make_file(self.out_dir(ws), act["name"], act["content"])
                     notes.append(f"\u2705 Created **{path.name}**")
                     self.recent.append({"path": path, "what": "created", "note": ""})
                 else:
                     log = []
-                    path, changes, lines = fe.run_edit(act, self.folders(), self.out_dir(), log.append)
+                    path, changes, lines = fe.run_edit(act, self.folders(ws), self.out_dir(ws), log.append)
                     notes.append(f"\u2705 Edited a copy of **{act['source']}** \u2192 **{path.name}** ({changes} change(s))")
                     self.recent.append({"path": path, "what": "edited copy", "note": "; ".join(s.strip() for s in lines)})
                 created.append(path)
@@ -133,7 +135,10 @@ class Files:
 
     def open_file(self):
         r = self.selected()
-        if r:
+        if r and Path(r["path"]).suffix.lower() in EXTENSIONS:
+            self.app.open_source(r["path"])
+            self.app.lift()
+        elif r:
             open_path(self.ns, r["path"])
 
     def open_dir(self):
@@ -188,11 +193,11 @@ def install(ns):
                 acts = fe.parse_actions(version["content"])
                 if acts:
                     app.status.set("Creating files ...")
-                    notes, created = app._files.run_actions(acts)
+                    notes, created = app._files.run_actions(acts, app.turn.workspace)
                     version = dict(version)
                     version["content"] = fe.display_text(version["content"], acts).rstrip() + "\n\n" + "\n".join(notes)
                     version["files"] = [str(p) for p in created]
-                    if created:
+                    if created and app.chat is app._reply_chat:
                         app.after(100, app._files.open)
         except Exception as e:
             app.status.set(f"Files: {str(e)[:120]}")
